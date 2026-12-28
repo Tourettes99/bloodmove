@@ -71,14 +71,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Blood (Windows experimental)
+      - name: Install Blood (Windows)
         shell: pwsh
         run: |
-          $url = "https://github.com/anomalyco/blood/releases/latest/download/blood-windows-x86_64.zip"
-          Invoke-WebRequest -Uri $url -OutFile blood.zip
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/anomalyco/blood/releases/latest" -Headers @{ "User-Agent" = "bloodmove-ci" }
+          $asset = $rel.assets | Where-Object { $_.name -like "*windows-x86_64.zip" } | Select-Object -First 1
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile blood.zip
           Expand-Archive -Path blood.zip -DestinationPath "$env:USERPROFILE\.blood"
           $bin = Get-ChildItem "$env:USERPROFILE\.blood" -Recurse -Filter "blood.exe" | Select-Object -First 1 -ExpandProperty DirectoryName
           echo "$bin" >> $env:GITHUB_PATH
+
+      - name: Setup MSVC Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
 
       - name: Check, test, and build
         shell: pwsh
