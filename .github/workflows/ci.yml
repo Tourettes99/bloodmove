@@ -39,8 +39,8 @@ jobs:
           ./bloodmove --bench
 
   macos:
-    name: macOS Apple Silicon (macos-15)
-    runs-on: macos-15
+    name: macOS Apple Silicon (macos-14)
+    runs-on: macos-14
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
