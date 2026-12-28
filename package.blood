@@ -19,6 +19,18 @@ Package {
                 "uuid",
             ]
         }
+        linux: Link {
+            c_sources: ["native/linux_platform.c"]
+            c_flags: ["-O2", "-D_GNU_SOURCE"]
+            libs: ["X11", "pthread", "m"]
+            ld_flags: ["-pthread"]
+        }
+        macos: Link {
+            c_sources: ["native/macos_platform.c"]
+            c_flags: ["-O2"]
+            frameworks: ["Cocoa", "CoreText", "CoreGraphics", "CoreFoundation"]
+            libs: ["m"]
+        }
     }
     windows: Windows {
         product: "BloodMove"

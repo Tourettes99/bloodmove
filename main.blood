@@ -179,7 +179,10 @@ priv fn run_selected_transfer(mut s: AppState) needs { WinPal } {
             return
         }
         // Fast O(1) same-volume entire-folder atomic move!
-        if s.mode == MODE_MOVE && path_same_volume(clean_src, target_dir) {
+        let src_b = str_to_bytes_buf(clean_src)
+        let dst_b = str_to_bytes_buf(clean_dst)
+        let same_vol = WinPal.bm_fs_same_volume(src_b.view_of(), src_b.len(), dst_b.view_of(), dst_b.len()) != 0
+        if s.mode == MODE_MOVE && same_vol {
             let t0 = WinPal.bm_now_ns()
             let sb = str_to_bytes_buf(clean_src)
             let db = str_to_bytes_buf(target_dir)

@@ -37,6 +37,7 @@ pub struct BmDirEntry {
 
 pub extern service WinPal {
     // Timing / System
+    fn bm_platform_id() -> u32 = "bm_platform_id"
     fn bm_now_ns() -> u64 = "bm_now_ns"
     fn bm_sleep_ms(ms: u32) = "bm_sleep_ms"
     fn bm_cpu_count() -> u32 = "bm_cpu_count"
@@ -112,6 +113,7 @@ pub extern service WinPal {
     fn bm_fs_last_error() -> u32 = "bm_fs_last_error"
     fn bm_fs_mkdir_all(@ptr path: [u8], path_len: u64) -> i32 = "bm_fs_mkdir_all"
     fn bm_fs_stat(@ptr path: [u8], path_len: u64, mut out: BmDirEntry) -> i32 = "bm_fs_stat"
+    fn bm_fs_same_volume(@ptr a: [u8], a_len: u64, @ptr b: [u8], b_len: u64) -> i32 = "bm_fs_same_volume"
     fn bm_fs_get_drive_mask() -> u32 = "bm_fs_get_drive_mask"
     fn bm_fs_find_first(
         @ptr pat: [u8],

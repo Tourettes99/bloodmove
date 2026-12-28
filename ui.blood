@@ -170,7 +170,7 @@ priv fn channel_title(ch: i32) -> str {
 priv fn channel_desc(ch: i32) -> str {
     if ch == CH_QUICK_MOVE { "Hardware-tuned local & atomic O(1) file mover" }
     else if ch == CH_BATCH_QUEUE { "Transfer history, checksums & queue telemetry" }
-    else if ch == CH_DRIVE_HEALTH { "Physical drive probe via DeviceIoControl (no admin needed)" }
+    else if ch == CH_DRIVE_HEALTH { "Physical drive probe (NVMe / SSD / HDD, no admin needed)" }
     else if ch == CH_LAN_RADAR { "Auto-discover BloodMove peers on your LAN via UDP" }
     else if ch == CH_SEND_PEER { "High-throughput TCP streaming with TransmitFile zero-copy" }
     else if ch == CH_RECV_VAULT { "Incoming LAN file receiver with FNV-1a verification" }

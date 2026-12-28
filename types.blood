@@ -346,7 +346,8 @@ pub fn path_basename(p: str) -> str {
 pub fn path_strip_trailing_sep(p: str) -> str {
     let bytes: [u8] = p
     let n = bytes.len()
-    while n > 3 && (bytes[n - 1] == 92 || bytes[n - 1] == 47) {
+    let min_keep: u64 = if p.starts_with("/") { 1 } else { 3 }
+    while n > min_keep && (bytes[n - 1] == 92 || bytes[n - 1] == 47) {
         n = n - 1
     }
     if n == bytes.len() { return p.clone() }
@@ -396,6 +397,9 @@ pub fn path_join(dir: str, name: str) -> str {
     let last = dir.byte(dlen - 1)
     if last == 92 || last == 47 {
         "${dir}${name}"
+    } else if dir.starts_with("/") {
+        // POSIX path (Linux / macOS)
+        "${dir}/${name}"
     } else {
         "${dir}\\${name}"
     }
@@ -440,6 +444,9 @@ pub fn fnv1a_init() -> u64 {
 }
 
 pub fn drive_root_of(path: str) -> str {
+    if path.starts_with("/") {
+        return "/"
+    }
     if path.len() >= 2 && path.byte(1) == 58 {
         let ch = path.byte(0)
         let up = if ch >= 97 && ch <= 122 { ch - 32 } else { ch }

@@ -106,6 +106,26 @@ uint32_t bm_fs_last_error(void) {
     return g_last_fs_err;
 }
 
+uint32_t bm_platform_id(void) {
+    return 0; // Windows
+}
+
+int32_t bm_fs_same_volume(const uint8_t *a_utf8, size_t a_len, const uint8_t *b_utf8, size_t b_len) {
+    wchar_t wa[1024], wb[1024];
+    utf8_to_wide_path(a_utf8, a_len, wa, 1024);
+    utf8_to_wide_path(b_utf8, b_len, wb, 1024);
+    const wchar_t *pa = wa;
+    const wchar_t *pb = wb;
+    if (pa[0] == L'\\' && pa[1] == L'\\' && pa[2] == L'?' && pa[3] == L'\\') pa += 4;
+    if (pb[0] == L'\\' && pb[1] == L'\\' && pb[2] == L'?' && pb[3] == L'\\') pb += 4;
+    if (pa[0] && pa[1] == L':' && pb[0] && pb[1] == L':') {
+        wchar_t ca = (pa[0] >= L'A' && pa[0] <= L'Z') ? (pa[0] + 32) : pa[0];
+        wchar_t cb = (pb[0] >= L'A' && pb[0] <= L'Z') ? (pb[0] + 32) : pb[0];
+        return (ca == cb) ? 1 : 0;
+    }
+    return 0;
+}
+
 static size_t wide_to_utf8(const wchar_t *src, uint8_t *dst, size_t cap) {
     if (!dst || cap == 0) return 0;
     if (!src || src[0] == L'\0') return 0;

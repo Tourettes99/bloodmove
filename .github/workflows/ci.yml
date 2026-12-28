@@ -1,0 +1,96 @@
+name: Cross-Platform CI (Windows / Linux / macOS)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux:
+    name: Linux (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libx11-dev pkg-config
+
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test, and build
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood build bloodmove.main --opt 3 -o ./bloodmove
+
+      - name: End-to-end verification
+        run: |
+          ./bloodmove --test-move
+          ./bloodmove --selftest-ui
+          ./bloodmove --bench
+
+  macos:
+    name: macOS Apple Silicon (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test, and build
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood build bloodmove.main --opt 3 -o ./bloodmove
+
+      - name: End-to-end verification
+        run: |
+          ./bloodmove --test-move
+          ./bloodmove --selftest-ui
+          ./bloodmove --bench
+
+  windows:
+    name: Windows (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Blood (Windows experimental)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/anomalyco/blood/releases/latest/download/blood-windows-x86_64.zip"
+          Invoke-WebRequest -Uri $url -OutFile blood.zip
+          Expand-Archive -Path blood.zip -DestinationPath "$env:USERPROFILE\.blood"
+          $bin = Get-ChildItem "$env:USERPROFILE\.blood" -Recurse -Filter "blood.exe" | Select-Object -First 1 -ExpandProperty DirectoryName
+          echo "$bin" >> $env:GITHUB_PATH
+
+      - name: Check, test, and build
+        shell: pwsh
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood build bloodmove.main --opt 3 -o .\bloodmove.exe
+
+      - name: End-to-end verification
+        shell: pwsh
+        run: |
+          .\bloodmove.exe --test-move
+          .\bloodmove.exe --selftest-ui
+          .\bloodmove.exe --bench

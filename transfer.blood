@@ -18,7 +18,9 @@ pub fn probe_path_hardware(path: str) -> DriveInfo needs { WinPal } {
     let model_len = Vec.filled<u64>(1, 0u64)
     let _ok = WinPal.bm_hw_probe(pbytes.view_of(), pbytes.len(), mut info, mut model_buf.slice_mut(0, 256), 256, mut model_len.slice_mut(0, 1))
     let root = drive_root_of(path)
-    let letter = if root.len() >= 2 {
+    let letter = if root == "/" {
+        "/"
+    } else if root.len() >= 2 {
         let b = std.bytes.Bytes.with_capacity(2)
         b.push_byte(root.byte(0))
         b.push_byte(58)
@@ -53,6 +55,14 @@ pub fn discover_local_drives(only_system_root: bool) -> Vec<DriveInfo> needs { W
         return out
     }
     let mask = WinPal.bm_fs_get_drive_mask()
+    if mask == 0 {
+        // POSIX (Linux / macOS): probe root filesystem & cwd
+        let cwd_buf = Vec.filled<u8>(512, 0u8)
+        let n = WinPal.bm_get_cwd(mut cwd_buf.slice_mut(0, 512), 512)
+        let cwd = bytes_to_str_lossy(cwd_buf.view_of(), n)
+        out.push(probe_path_hardware(cwd))
+        return out
+    }
     let i: u32 = 0
     while i < 26 {
         if ((mask >> i) & 1) != 0 {
@@ -231,8 +241,9 @@ pub fn execute_single_file(
     let sb = str_to_bytes_buf(src)
     let db = str_to_bytes_buf(dst)
 
-    // Fastest possible physical move on same volume: O(1) NTFS metadata rename!
-    if mode == MODE_MOVE && path_same_volume(src, dst) {
+    // Fastest possible physical move on same volume: O(1) metadata rename (NTFS MoveFileExW / POSIX rename)!
+    let same_vol = WinPal.bm_fs_same_volume(sb.view_of(), sb.len(), db.view_of(), db.len()) != 0
+    if mode == MODE_MOVE && same_vol {
         let moved = WinPal.bm_fs_move_fast(sb.view_of(), sb.len(), db.view_of(), db.len())
         if moved != 0 {
             let t1 = WinPal.bm_now_ns()
@@ -246,7 +257,7 @@ pub fn execute_single_file(
                 elapsed_ms: ms,
                 speed_mbs: mbs,
                 checksum: 0,
-                note: "Atomic NTFS rename (O(1))",
+                note: "Atomic rename (O(1))",
             }
         }
     }

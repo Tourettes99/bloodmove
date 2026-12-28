@@ -2,7 +2,7 @@
 
 ![BloodMove pulsing while actively transferring and switching channels](./media/bloodmove-pulsing-demo.gif)
 
-A native Windows desktop **file moving & LAN transfer application** built in the **[Blood programming language](https://github.com/anomalyco/blood) (`v0.0.25`)** with a thin Win32 hardware/IO/Winsock2 shim (`native/win_platform.c`). It features a **Discord-inspired dark-crimson glass UI**, **procedural pulsing blood veins and wet clearcoat textures rendered in pure Blood**, and a **hardware-aware transfer engine** tuned automatically for NVMe SSD, SATA SSD, spinning HDD, USB, and LAN hardware.
+A cross-platform **Windows / Linux / macOS** desktop **file moving & LAN transfer application** built in the **[Blood programming language](https://github.com/anomalyco/blood) (`v0.0.25`)** with thin native platform shims (`native/win_platform.c`, `native/linux_platform.c`, `native/macos_platform.c` sharing `native/bm_platform.h`). It features a **Discord-inspired dark-crimson glass UI**, **procedural pulsing blood veins and wet clearcoat textures rendered in pure Blood**, and a **hardware-aware transfer engine** tuned automatically for NVMe SSD, SATA SSD, spinning HDD, USB, and LAN hardware.
 
 > Built to push real file transfer speeds as close to your physical drive limits as Windows allows — without requiring Administrator privileges.
 
@@ -77,8 +77,22 @@ BloodMove probes volume metadata without admin rights using `CreateFileW(..., dw
 - `tests.blood` — Pure-Blood unit tests
 - `native/win_platform.c` — Thin Win32 platform shim (windowing, `IFileOpenDialog`, `DeviceIoControl`, overlapped I/O, Winsock2, GDI font atlas)
 
-## Build & Run (Windows)
+## Platform Support Matrix
 
+| Capability | Windows (`win_platform.c`) | Linux (`linux_platform.c`) | macOS (`macos_platform.c`) |
+| --- | --- | --- | --- |
+| Native Window & Loop | Win32 + DWM dark titlebar | X11 (`XPutImage` + `XC_hand2`) | Cocoa / AppKit (`NSWindow` DarkAqua) |
+| Font Atlas | GDI (`Segoe UI` / `Consolas`) | X11 font + headless 5×7 fallback | CoreText (`Helvetica Neue` / `Menlo`) |
+| File / Folder Pickers | `IFileOpenDialog` / `GetOpenFileNameW` | `zenity` / `kdialog` | Native `NSOpenPanel` |
+| Hardware Probe | `DeviceIoControl` (no admin) | `/sys/block/*/queue/rotational` + `statvfs` | `statfs` + `sysctl` (`hw.model`) |
+| Direct / Fast I/O | `FILE_FLAG_NO_BUFFERING` + overlapped `QD2` | `O_DIRECT` + `copy_file_range` + `posix_fallocate` | APFS `clonefile()` CoW + `F_NOCACHE` + `F_PREALLOCATE` |
+| O(1) Same-Volume Move | `MoveFileExW` | `rename()` (`st_dev` check) | `rename()` (`st_dev` check) |
+| Zero-Copy LAN Send | Winsock2 `TransmitFile` | Linux `sendfile()` | macOS `sendfile()` |
+| Peer Auto-Discovery | UDP broadcast (`47822`) | UDP broadcast (`47822`) | UDP broadcast (`47822`) |
+
+## Build & Run
+
+### Windows
 Requires **Blood (`v0.0.25`)**, **LLVM/Clang**, and **Visual Studio 2022 Build Tools + Windows 10/11 SDK**.
 
 ```powershell
@@ -87,12 +101,35 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 # Launch native Windows GUI
 .\bloodmove.exe
+```
 
-# Run built-in checks & benchmarks
-.\bloodmove.exe --bench        # real storage benchmark inside .\test_arena\
-.\bloodmove.exe --test-move    # end-to-end UTF-8, space, empty, tiny & folder move tests
-.\bloodmove.exe --selftest-ui  # hitbox & action self-test
-.\bloodmove.exe --media        # export screenshots + GIF frames to .\media\
+### Linux (Ubuntu / Debian / Fedora)
+Requires **Blood (`v0.0.25`)**, **`clang`**, **`lld`**, and **`libx11-dev`** (`zenity` optional for pickers, `xclip`/`wl-paste` optional for clipboard).
+
+```bash
+sudo apt install -y clang lld libx11-dev pkg-config zenity
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+export PATH="$HOME/.blood/bin:$PATH"
+./build.sh
+./bloodmove
+```
+
+### macOS (Apple Silicon)
+Requires **Blood (`v0.0.25`)** and Xcode Command Line Tools (`xcode-select --install`).
+
+```bash
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+export PATH="$HOME/.blood/bin:$PATH"
+./build.sh
+./bloodmove
+```
+
+### Built-in Verification & Benchmarks (All Platforms)
+```bash
+./bloodmove --bench        # real storage benchmark inside ./test_arena/
+./bloodmove --test-move    # end-to-end UTF-8, space, empty, tiny & folder move tests
+./bloodmove --selftest-ui  # hitbox & action self-test
+./bloodmove --media        # export screenshots + GIF frames to ./media/
 ```
 
 ## Run Unit Tests
