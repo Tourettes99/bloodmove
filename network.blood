@@ -1,0 +1,284 @@
+namespace bloodmove
+
+// BloodMove Binary Wire Protocol ("BLDM")
+// Header (28 bytes, little-endian):
+//   [0..4]   magic "BLDM"
+//   [4]      version (1)
+//   [5]      msg_type (1=FILE_OFFER, 2=ACK_OK, 3=FILE_DONE, 4=HASH_OK, 5=HASH_ERR)
+//   [6..8]   name_len (u16)
+//   [8..16]  file_size (u64)
+//   [16..24] fnv1a_checksum (u64)
+//   [24..28] flags (u32)
+
+pub const BM_NET_PORT: u16 = 47821
+pub const BM_DISC_PORT: u16 = 47822
+pub const BM_PROTO_VER: u8 = 1
+pub const BM_MSG_OFFER: u8 = 1
+pub const BM_MSG_OK: u8 = 2
+pub const BM_MSG_HASH_OK: u8 = 4
+pub const BM_MSG_HASH_ERR: u8 = 5
+pub const BM_SOCK_BUF: i32 = 4194304 // 4 MiB TCP send/recv buffers
+
+pub fn encode_net_header(msg_type: u8, name_len: u16, file_size: u64, checksum: u64, flags: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(28)
+    b.push_byte(66) // B
+    b.push_byte(76) // L
+    b.push_byte(68) // D
+    b.push_byte(77) // M
+    b.push_byte(BM_PROTO_VER)
+    b.push_byte(msg_type)
+    b.push_u16_le(name_len)
+    b.push_u64_le(file_size)
+    b.push_u64_le(checksum)
+    b.push_u32_le(flags)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@derive(Copy)
+pub struct NetHeader {
+    valid: bool
+    msg_type: u8
+    name_len: u16
+    file_size: u64
+    checksum: u64
+    flags: u32
+}
+
+pub fn read_u16_le(d: [u8], off: u64) -> u16 {
+    d[off].to_u16() | (d[off + 1].to_u16() << 8)
+}
+
+pub fn read_u32_le(d: [u8], off: u64) -> u32 {
+    d[off].to_u32() | (d[off + 1].to_u32() << 8) | (d[off + 2].to_u32() << 16) | (d[off + 3].to_u32() << 24)
+}
+
+pub fn read_u64_le(d: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(d, off).to_u64()
+    let hi = read_u32_le(d, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+pub fn decode_net_header(d: [u8]) -> NetHeader {
+    if d.len() < 28 {
+        return NetHeader { valid: false, msg_type: 0, name_len: 0, file_size: 0, checksum: 0, flags: 0 }
+    }
+    if d[0] != 66 || d[1] != 76 || d[2] != 68 || d[3] != 77 || d[4] != BM_PROTO_VER {
+        return NetHeader { valid: false, msg_type: 0, name_len: 0, file_size: 0, checksum: 0, flags: 0 }
+    }
+    NetHeader {
+        valid: true,
+        msg_type: d[5],
+        name_len: read_u16_le(d, 6),
+        file_size: read_u64_le(d, 8),
+        checksum: read_u64_le(d, 16),
+        flags: read_u32_le(d, 24),
+    }
+}
+
+// UDP LAN discovery beacon: "BLDMBEACON|<port>|<drive_tag>|<hostname>"
+pub fn encode_beacon(port: u16, drive_tag: str, hostname: str) -> Vec<u8> {
+    let s = "BLDMBEACON|${port}|${drive_tag}|${hostname}"
+    str_to_bytes_buf(s)
+}
+
+pub struct BeaconInfo {
+    valid: bool
+    port: u16
+    drive_tag: str
+    hostname: str
+}
+
+pub fn decode_beacon(raw: [u8], len: u64) -> BeaconInfo {
+    let s = bytes_to_str_lossy(raw, len)
+    if !s.starts_with("BLDMBEACON|") {
+        return BeaconInfo { valid: false, port: 0, drive_tag: "", hostname: "" }
+    }
+    let parts = s.split("|")
+    if parts.len() < 4 {
+        return BeaconInfo { valid: false, port: 0, drive_tag: "", hostname: "" }
+    }
+    let p = try { std.num.parse_u64(parts[1])?.to_u16() } catch { _ => BM_NET_PORT }
+    BeaconInfo {
+        valid: true,
+        port: p,
+        drive_tag: parts[2].clone(),
+        hostname: parts[3].clone(),
+    }
+}
+
+pub fn net_send_file(host: str, port: u16, src_path: str, use_transmit_file: bool) -> ExecOutcome needs { WinPal } {
+    let t0 = WinPal.bm_now_ns()
+    let st_opt = stat_path(src_path)
+    let .Some(st) = st_opt else {
+        return ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "source missing" }
+    }
+    let hb = str_to_bytes_buf(host)
+    let sock = WinPal.bm_net_tcp_connect(hb.view_of(), hb.len(), port, BM_SOCK_BUF)
+    if sock == 0 {
+        return ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "connect failed" }
+    }
+    defer WinPal.bm_net_close(sock)
+
+    let name = path_basename(src_path)
+    let name_b = str_to_bytes_buf(name)
+    let sb = str_to_bytes_buf(src_path)
+    let fh = WinPal.bm_fs_open(sb.view_of(), sb.len(), 8, 0) // SEQUENTIAL_SCAN
+    if fh == 0 {
+        return ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "open src failed" }
+    }
+    defer WinPal.bm_fs_close(fh)
+
+    // Flag bit0: 1 if sender uses zero-copy TransmitFile (receiver computes hash & reports)
+    let flags: u32 = if use_transmit_file { 1 } else { 0 }
+    let hdr = encode_net_header(BM_MSG_OFFER, name_b.len().to_u16(), st.size, 0, flags)
+    if WinPal.bm_net_send_all(sock, hdr.view_of(), 28) != 28 {
+        return ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "send hdr err" }
+    }
+    if WinPal.bm_net_send_all(sock, name_b.view_of(), name_b.len().to_u32()) < 0 {
+        return ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "send name err" }
+    }
+
+    let hash = fnv1a_init()
+    let sent_total: u64 = 0
+    let used_zc = false
+    if use_transmit_file && st.size > 0 {
+        let zc = WinPal.bm_net_transmit_file(sock, fh, st.size)
+        if zc != 0 {
+            used_zc = true
+            sent_total = st.size
+        }
+    }
+
+    if !used_zc {
+        let _sk = WinPal.bm_fs_seek(fh, 0)
+        let buf = Vec.filled<u8>(1048576, 0u8) // 1 MiB tuned stream buffer
+        while sent_total < st.size {
+            let got = WinPal.bm_fs_read_raw(fh, mut buf.slice_mut(0, 1048576), 1048576)
+            if got <= 0 { break }
+            let g = got.to_u64()
+            hash = fnv1a_step(hash, buf.view_of()[0..g])
+            if WinPal.bm_net_send_all(sock, buf.view_of(), got.to_u32()) < 0 {
+                return ExecOutcome { ok: false, instant_rename: false, bytes: sent_total, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "send stream err" }
+            }
+            sent_total = sent_total + g
+        }
+    }
+
+    // Read receiver verification ACK header (28 bytes)
+    let ack_buf = Vec.filled<u8>(28, 0u8)
+    let ack_got = WinPal.bm_net_recv_all(sock, mut ack_buf.slice_mut(0, 28), 28)
+    let t1 = WinPal.bm_now_ns()
+    let ms = ((t1 - t0).to_f64()) / 1000000.0
+    let mbs = if ms > 0.001 { (sent_total.to_f64() / 1048576.0) / (ms / 1000.0) } else { 9999.0 }
+
+    if ack_got == 28 {
+        let ack = decode_net_header(ack_buf.view_of())
+        let verified = ack.valid && (ack.msg_type == BM_MSG_HASH_OK) && (used_zc || ack.checksum == hash)
+        let tag = if used_zc { "LAN TransmitFile zero-copy" } else { "LAN 1MB TCP stream" }
+        ExecOutcome {
+            ok: verified,
+            instant_rename: false,
+            bytes: sent_total,
+            elapsed_ms: ms,
+            speed_mbs: mbs,
+            checksum: ack.checksum,
+            note: if verified { tag } else { "checksum mismatch" },
+        }
+    } else {
+        ExecOutcome { ok: false, instant_rename: false, bytes: sent_total, elapsed_ms: ms, speed_mbs: mbs, checksum: 0, note: "no ACK" }
+    }
+}
+
+pub struct RecvOutcome {
+    accepted: bool
+    ok: bool
+    name: str
+    dst_path: str
+    peer_ip: str
+    bytes: u64
+    elapsed_ms: f64
+    speed_mbs: f64
+    checksum: u64
+}
+
+// Non-blocking poll on listen socket: accepts at most 1 incoming transfer if pending.
+pub fn net_poll_receive_one(listen_h: u64, vault_dir: str) -> RecvOutcome needs { WinPal } {
+    if listen_h == 0 {
+        return RecvOutcome { accepted: false, ok: false, name: "", dst_path: "", peer_ip: "", bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0 }
+    }
+    let ip_arr = Vec.filled<u32>(1, 0u32)
+    let cs = WinPal.bm_net_tcp_accept(listen_h, mut ip_arr.slice_mut(0, 1), BM_SOCK_BUF)
+    if cs == 0 {
+        return RecvOutcome { accepted: false, ok: false, name: "", dst_path: "", peer_ip: "", bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0 }
+    }
+    defer WinPal.bm_net_close(cs)
+    let peer_ip = ip_be_to_str(ip_arr[0])
+    let t0 = WinPal.bm_now_ns()
+
+    let hdr_buf = Vec.filled<u8>(28, 0u8)
+    if WinPal.bm_net_recv_all(cs, mut hdr_buf.slice_mut(0, 28), 28) != 28 {
+        return RecvOutcome { accepted: true, ok: false, name: "", dst_path: "", peer_ip: peer_ip, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0 }
+    }
+    let hdr = decode_net_header(hdr_buf.view_of())
+    if !hdr.valid || hdr.msg_type != BM_MSG_OFFER || hdr.name_len == 0 || hdr.name_len > 512 {
+        return RecvOutcome { accepted: true, ok: false, name: "", dst_path: "", peer_ip: peer_ip, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0 }
+    }
+
+    let nlen = hdr.name_len.to_u64()
+    let nbuf = Vec.filled<u8>(nlen, 0u8)
+    if WinPal.bm_net_recv_all(cs, mut nbuf.slice_mut(0, nlen), nlen.to_u32()) != nlen.to_i32() {
+        return RecvOutcome { accepted: true, ok: false, name: "", dst_path: "", peer_ip: peer_ip, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0 }
+    }
+    let raw_name = bytes_to_str_lossy(nbuf.view_of(), nlen)
+    let safe_name = path_basename(raw_name)
+    let _mk = ensure_dir(vault_dir)
+    let dst = path_join(vault_dir, safe_name)
+    let db = str_to_bytes_buf(dst)
+    let hd = WinPal.bm_fs_open(db.view_of(), db.len(), 1 | 8, hdr.file_size) // PREALLOC + SEQ
+    if hd == 0 {
+        return RecvOutcome { accepted: true, ok: false, name: safe_name, dst_path: dst, peer_ip: peer_ip, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0 }
+    }
+    defer WinPal.bm_fs_close(hd)
+
+    let buf = Vec.filled<u8>(1048576, 0u8)
+    let rem = hdr.file_size
+    let hash = fnv1a_init()
+    let ok = true
+    while rem > 0 {
+        let want: u64 = if rem > 1048576 { 1048576 } else { rem }
+        let got = WinPal.bm_net_recv_some(cs, mut buf.slice_mut(0, want), want.to_u32())
+        if got <= 0 {
+            ok = false
+            break
+        }
+        let g = got.to_u64()
+        hash = fnv1a_step(hash, buf.view_of()[0..g])
+        let w = WinPal.bm_fs_write_raw(hd, buf.view_of(), got.to_u32())
+        if w != got.to_i64() {
+            ok = false
+            break
+        }
+        rem = rem - g
+    }
+    let _fl = WinPal.bm_fs_flush(hd)
+
+    let ack_type = if ok { BM_MSG_HASH_OK } else { BM_MSG_HASH_ERR }
+    let ack = encode_net_header(ack_type, 0, hdr.file_size - rem, hash, 0)
+    let _sa = WinPal.bm_net_send_all(cs, ack.view_of(), 28)
+
+    let t1 = WinPal.bm_now_ns()
+    let ms = ((t1 - t0).to_f64()) / 1000000.0
+    let done = hdr.file_size - rem
+    let mbs = if ms > 0.001 { (done.to_f64() / 1048576.0) / (ms / 1000.0) } else { 9999.0 }
+    RecvOutcome {
+        accepted: true,
+        ok: ok,
+        name: safe_name,
+        dst_path: dst,
+        peer_ip: peer_ip,
+        bytes: done,
+        elapsed_ms: ms,
+        speed_mbs: mbs,
+        checksum: hash,
+    }
+}

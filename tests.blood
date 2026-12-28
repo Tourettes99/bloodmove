@@ -1,0 +1,66 @@
+namespace bloodmove
+
+test "hardware tune policy matches ssd vs hdd physics" {
+    let nvme = compute_tune_profile(DRIVE_NVME, DRIVE_NVME, false, 4096, TUNE_AUTO)
+    assert nvme.use_no_buffering
+    assert nvme.chunk_bytes == 4194304
+    assert nvme.queue_depth == 2
+    assert nvme.file_workers >= 4
+
+    // Slowest drive (HDD) must dictate single sequential stream to prevent head thrashing!
+    let mixed = compute_tune_profile(DRIVE_NVME, DRIVE_HDD, false, 512, TUNE_AUTO)
+    assert mixed.kind == DRIVE_HDD
+    assert mixed.queue_depth == 1
+    assert mixed.file_workers == 1
+    assert mixed.chunk_bytes == 8388608
+    assert !mixed.use_no_buffering
+
+    // Same physical HDD triggers RAM-batch sequential mode
+    let same_hdd = compute_tune_profile(DRIVE_HDD, DRIVE_HDD, true, 4096, TUNE_AUTO)
+    assert same_hdd.same_disk_ram_batch
+}
+
+test "net protocol header roundtrip" {
+    let hdr_bytes = encode_net_header(BM_MSG_OFFER, 21, 9876543210, 0xdeadbeefcafebabe, 1)
+    assert hdr_bytes.len() == 28
+    let dec = decode_net_header(hdr_bytes.view_of())
+    assert dec.valid
+    assert dec.msg_type == BM_MSG_OFFER
+    assert dec.name_len == 21
+    assert dec.file_size == 9876543210
+    assert dec.checksum == 0xdeadbeefcafebabe
+    assert dec.flags == 1
+}
+
+test "udp beacon roundtrip" {
+    let pkt = encode_beacon(47821, "NVMe", "WORKSTATION")
+    let b = decode_beacon(pkt.view_of(), pkt.len())
+    assert b.valid
+    assert b.port == 47821
+    assert b.drive_tag == "NVMe"
+    assert b.hostname == "WORKSTATION"
+}
+
+test "cardiac pulse wave dual peak" {
+    let p_systole = cardiac_wave(0.14)
+    let p_diastole = cardiac_wave(0.31)
+    let p_rest = cardiac_wave(0.75)
+    assert p_systole > 0.9
+    assert p_diastole > 0.45
+    assert p_rest < 0.15
+}
+
+test "fnv1a checksum deterministic" {
+    let a = str_to_bytes_buf("bloodmove")
+    let h1 = fnv1a_step(fnv1a_init(), a.view_of())
+    let h2 = fnv1a_step(fnv1a_init(), a.view_of())
+    assert h1 == h2
+    assert h1 != fnv1a_init()
+}
+
+test "path helpers" {
+    assert path_same_volume("C:\\a\\b.txt", "c:\\d\\e.txt")
+    assert !path_same_volume("C:\\a.txt", "D:\\b.txt")
+    assert path_basename("C:\\Users\\demo\\video.mp4") == "video.mp4"
+    assert drive_root_of("e:\\folder") == "E:\\"
+}

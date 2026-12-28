@@ -1,0 +1,454 @@
+namespace bloodmove
+
+// Drive classification constants
+pub const DRIVE_UNKNOWN: u32 = 0
+pub const DRIVE_NVME: u32 = 1
+pub const DRIVE_SATA_SSD: u32 = 2
+pub const DRIVE_HDD: u32 = 3
+pub const DRIVE_USB: u32 = 4
+pub const DRIVE_NETWORK: u32 = 5
+pub const DRIVE_RAMDISK: u32 = 6
+
+// Transfer modes
+pub const MODE_MOVE: u32 = 0
+pub const MODE_COPY: u32 = 1
+pub const MODE_NET_SEND: u32 = 2
+
+// Hardware tuner presets
+pub const TUNE_AUTO: u32 = 0
+pub const TUNE_NVME: u32 = 1
+pub const TUNE_SATA: u32 = 2
+pub const TUNE_HDD: u32 = 3
+pub const TUNE_NET: u32 = 4
+
+// Channels (Discord-like navigation)
+pub const CH_QUICK_MOVE: i32 = 0
+pub const CH_BATCH_QUEUE: i32 = 1
+pub const CH_DRIVE_HEALTH: i32 = 2
+pub const CH_LAN_RADAR: i32 = 3
+pub const CH_SEND_PEER: i32 = 4
+pub const CH_RECV_VAULT: i32 = 5
+pub const CH_SPEED_BENCH: i32 = 6
+pub const CH_VEIN_LAB: i32 = 7
+
+// Transfer item status
+pub const ST_QUEUED: u32 = 0
+pub const ST_MOVING: u32 = 1
+pub const ST_DONE: u32 = 2
+pub const ST_INSTANT: u32 = 3
+pub const ST_ERROR: u32 = 4
+
+pub struct DriveInfo {
+    letter: str
+    root: str
+    model: str
+    drive_kind: u32
+    bus_type: u32
+    seek_penalty: u32
+    logical_sector: u32
+    physical_sector: u32
+    disk_number: u32
+    total_bytes: u64
+    free_bytes: u64
+    online: bool
+}
+
+@derive(Copy)
+pub struct TuneProfile {
+    kind: u32
+    chunk_bytes: u32
+    sector_align: u32
+    queue_depth: u32
+    file_workers: u32
+    use_no_buffering: bool
+    use_sequential: bool
+    use_write_through: bool
+    use_transmit_file: bool
+    same_disk_ram_batch: bool
+    net_streams: u32
+}
+
+pub struct TransferJob {
+    id: u64
+    name: str
+    src: str
+    dst: str
+    size_bytes: u64
+    done_bytes: u64
+    elapsed_ms: f64
+    speed_mbs: f64
+    status: u32
+    mode: u32
+    checksum: u64
+    note: str
+    timestamp: str
+    is_net: bool
+    verified: bool
+}
+
+pub struct NetPeer {
+    name: str
+    ip: str
+    port: u16
+    drive_tag: str
+    speed_hint: f64
+    last_seen_ms: u64
+    online: bool
+}
+
+@derive(Copy)
+pub struct BenchResult {
+    has_data: bool
+    file_mb: f64
+    naive_mbs: f64
+    naive_ms: f64
+    tuned_mbs: f64
+    tuned_ms: f64
+    direct_mbs: f64
+    direct_ms: f64
+    atomic_ms: f64
+    speedup_vs_naive: f64
+    net_loopback_mbs: f64
+    net_loopback_ms: f64
+}
+
+pub fn drive_kind_name(kind: u32) -> str {
+    if kind == DRIVE_NVME { "NVMe SSD" }
+    else if kind == DRIVE_SATA_SSD { "SATA SSD" }
+    else if kind == DRIVE_HDD { "HDD Disk" }
+    else if kind == DRIVE_USB { "USB Drive" }
+    else if kind == DRIVE_NETWORK { "Network" }
+    else if kind == DRIVE_RAMDISK { "RAM Disk" }
+    else { "Unknown" }
+}
+
+pub fn drive_kind_short(kind: u32) -> str {
+    if kind == DRIVE_NVME { "NVMe" }
+    else if kind == DRIVE_SATA_SSD { "SSD" }
+    else if kind == DRIVE_HDD { "HDD" }
+    else if kind == DRIVE_USB { "USB" }
+    else if kind == DRIVE_NETWORK { "NET" }
+    else if kind == DRIVE_RAMDISK { "RAM" }
+    else { "DSK" }
+}
+
+pub fn bus_type_name(bus: u32) -> str {
+    if bus == 17 { "NVMe PCIe" }
+    else if bus == 11 { "SATA" }
+    else if bus == 7 { "USB" }
+    else if bus == 10 { "SAS" }
+    else if bus == 8 { "RAID" }
+    else if bus == 1 { "SCSI" }
+    else if bus == 14 { "Virtual" }
+    else if bus == 15 { "FileBacked" }
+    else if bus == 12 { "SD" }
+    else if bus == 13 { "MMC" }
+    else { "Generic" }
+}
+
+pub fn tune_preset_name(preset: u32) -> str {
+    if preset == TUNE_AUTO { "AUTO (HW-Matched)" }
+    else if preset == TUNE_NVME { "NVMe Direct" }
+    else if preset == TUNE_SATA { "SATA SSD Pipe" }
+    else if preset == TUNE_HDD { "HDD Sequential" }
+    else if preset == TUNE_NET { "LAN Striped" }
+    else { "AUTO" }
+}
+
+// Compute physically optimal transfer parameters from source & destination hardware.
+pub fn compute_tune_profile(src_kind: u32, dst_kind: u32, same_physical_disk: bool, dst_sector: u32, override_preset: u32) -> TuneProfile {
+    let eff_kind = if override_preset == TUNE_NVME {
+        DRIVE_NVME
+    } else if override_preset == TUNE_SATA {
+        DRIVE_SATA_SSD
+    } else if override_preset == TUNE_HDD {
+        DRIVE_HDD
+    } else if override_preset == TUNE_NET {
+        DRIVE_NETWORK
+    } else {
+        // Bottleneck-aware automatic selection: slowest side dictates seek safety!
+        if src_kind == DRIVE_HDD || dst_kind == DRIVE_HDD {
+            DRIVE_HDD
+        } else if src_kind == DRIVE_USB || dst_kind == DRIVE_USB {
+            DRIVE_USB
+        } else if src_kind == DRIVE_NETWORK || dst_kind == DRIVE_NETWORK {
+            DRIVE_NETWORK
+        } else if src_kind == DRIVE_SATA_SSD || dst_kind == DRIVE_SATA_SSD {
+            DRIVE_SATA_SSD
+        } else {
+            DRIVE_NVME
+        }
+    }
+
+    let sector = if dst_sector >= 512 { dst_sector } else { 4096 }
+
+    if eff_kind == DRIVE_NVME {
+        TuneProfile {
+            kind: DRIVE_NVME,
+            chunk_bytes: 4194304, // 4 MiB aligned DMA bursts
+            sector_align: sector,
+            queue_depth: 2,       // Double-buffered overlapped R/W
+            file_workers: 6,      // High parallel small-file saturation
+            use_no_buffering: true,
+            use_sequential: true,
+            use_write_through: false,
+            use_transmit_file: true,
+            same_disk_ram_batch: false,
+            net_streams: 4,
+        }
+    } else if eff_kind == DRIVE_SATA_SSD {
+        TuneProfile {
+            kind: DRIVE_SATA_SSD,
+            chunk_bytes: 2097152, // 2 MiB
+            sector_align: sector,
+            queue_depth: 2,
+            file_workers: 4,
+            use_no_buffering: true,
+            use_sequential: true,
+            use_write_through: false,
+            use_transmit_file: true,
+            same_disk_ram_batch: false,
+            net_streams: 2,
+        }
+    } else if eff_kind == DRIVE_HDD {
+        TuneProfile {
+            kind: DRIVE_HDD,
+            chunk_bytes: 8388608, // 8 MiB contiguous sweep to minimize seek overhead!
+            sector_align: sector,
+            queue_depth: 1,       // Single sequential queue (NEVER thrash heads!)
+            file_workers: 1,      // 1 worker avoids random head jumping
+            use_no_buffering: false,
+            use_sequential: true,
+            use_write_through: false,
+            use_transmit_file: true,
+            same_disk_ram_batch: same_physical_disk,
+            net_streams: 1,
+        }
+    } else if eff_kind == DRIVE_USB {
+        TuneProfile {
+            kind: DRIVE_USB,
+            chunk_bytes: 1048576, // 1 MiB friendly to USB controllers
+            sector_align: sector,
+            queue_depth: 1,
+            file_workers: 2,
+            use_no_buffering: false,
+            use_sequential: true,
+            use_write_through: false,
+            use_transmit_file: false,
+            same_disk_ram_batch: false,
+            net_streams: 1,
+        }
+    } else {
+        // Network / LAN
+        TuneProfile {
+            kind: DRIVE_NETWORK,
+            chunk_bytes: 1048576, // 1 MiB TCP segments
+            sector_align: 4096,
+            queue_depth: 2,
+            file_workers: 2,
+            use_no_buffering: false,
+            use_sequential: true,
+            use_write_through: false,
+            use_transmit_file: true,
+            same_disk_ram_batch: false,
+            net_streams: 4,
+        }
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    let f = bytes.to_f64()
+    if bytes >= 1099511627776 {
+        let tb = f / 1099511627776.0
+        "${format_f1(tb)} TB"
+    } else if bytes >= 1073741824 {
+        let gb = f / 1073741824.0
+        "${format_f1(gb)} GB"
+    } else if bytes >= 1048576 {
+        let mb = f / 1048576.0
+        "${format_f1(mb)} MB"
+    } else if bytes >= 1024 {
+        let kb = f / 1024.0
+        "${format_f1(kb)} KB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+pub fn format_f1(v: f64) -> str {
+    let neg = v < 0.0
+    let a = if neg { 0.0 - v } else { v }
+    let scaled = (a * 10.0 + 0.5).to_u64()
+    let whole = scaled / 10
+    let frac = scaled - whole * 10
+    let prefix = if neg { "-" } else { "" }
+    "${prefix}${whole}.${frac}"
+}
+
+pub fn format_f2(v: f64) -> str {
+    let neg = v < 0.0
+    let a = if neg { 0.0 - v } else { v }
+    let scaled = (a * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100
+    let frac = scaled - whole * 100
+    let pad = if frac < 10 { "0" } else { "" }
+    let prefix = if neg { "-" } else { "" }
+    "${prefix}${whole}.${pad}${frac}"
+}
+
+pub fn format_speed(mbs: f64) -> str {
+    if mbs >= 1024.0 {
+        "${format_f2(mbs / 1024.0)} GB/s"
+    } else {
+        "${format_f1(mbs)} MB/s"
+    }
+}
+
+pub fn format_hex_u64_short(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(8)
+    let shift: u64 = 28
+    let i: u64 = 0
+    while i < 8 {
+        let nib = (v >> shift) & 0x0f
+        b.push_byte(digits.byte(nib))
+        if shift >= 4 { shift = shift - 4 }
+        i = i + 1
+    }
+    try { b.to_str()? } catch { _ => "00000000" }
+}
+
+pub fn path_basename(p: str) -> str {
+    let bytes: [u8] = p
+    let n = bytes.len()
+    // Strip trailing slashes (except root like C:\)
+    while n > 3 && (bytes[n - 1] == 92 || bytes[n - 1] == 47) {
+        n = n - 1
+    }
+    let last_sep: u64 = n
+    let i: u64 = 0
+    while i < n {
+        let c = bytes[i]
+        if c == 92 || c == 47 {
+            last_sep = i
+        }
+        i = i + 1
+    }
+    if last_sep < n && last_sep + 1 < n {
+        let b = std.bytes.Bytes.with_capacity(n - last_sep - 1)
+        b.push_bytes(bytes[(last_sep + 1)..n])
+        try { b.to_str()? } catch { _ => p.clone() }
+    } else {
+        p.clone()
+    }
+}
+
+pub fn path_strip_trailing_sep(p: str) -> str {
+    let bytes: [u8] = p
+    let n = bytes.len()
+    while n > 3 && (bytes[n - 1] == 92 || bytes[n - 1] == 47) {
+        n = n - 1
+    }
+    if n == bytes.len() { return p.clone() }
+    let b = std.bytes.Bytes.with_capacity(n)
+    b.push_bytes(bytes[0..n])
+    try { b.to_str()? } catch { _ => p.clone() }
+}
+
+pub fn path_lower_ascii(p: str) -> str {
+    let bytes: [u8] = p
+    let n = bytes.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let c = bytes[i]
+        if c == 47 {
+            b.push_byte(92)
+        } else if c >= 65 && c <= 90 {
+            b.push_byte(c + 32)
+        } else {
+            b.push_byte(c)
+        }
+        i = i + 1
+    }
+    try { b.to_str()? } catch { _ => p.clone() }
+}
+
+pub fn path_eq_ci(a: str, b: str) -> bool {
+    path_lower_ascii(path_strip_trailing_sep(a)) == path_lower_ascii(path_strip_trailing_sep(b))
+}
+
+pub fn path_is_inside(child: str, parent: str) -> bool {
+    let c = path_lower_ascii(path_strip_trailing_sep(child))
+    let p = path_lower_ascii(path_strip_trailing_sep(parent))
+    if p.len() == 0 { return false }
+    if c == p { return true }
+    if c.len() > p.len() && c.starts_with(p) {
+        let sep = c.byte(p.len())
+        return sep == 92 || p.byte(p.len() - 1) == 92
+    }
+    false
+}
+
+pub fn path_join(dir: str, name: str) -> str {
+    let dlen = dir.len()
+    if dlen == 0 { return name.clone() }
+    let last = dir.byte(dlen - 1)
+    if last == 92 || last == 47 {
+        "${dir}${name}"
+    } else {
+        "${dir}\\${name}"
+    }
+}
+
+pub fn path_same_volume(a: str, b: str) -> bool {
+    if a.len() >= 2 && b.len() >= 2 {
+        if a.byte(1) == 58 && b.byte(1) == 58 {
+            let ca = a.byte(0)
+            let cb = b.byte(0)
+            let la = if ca >= 65 && ca <= 90 { ca + 32 } else { ca }
+            let lb = if cb >= 65 && cb <= 90 { cb + 32 } else { cb }
+            return la == lb
+        }
+    }
+    false
+}
+
+pub fn ip_be_to_str(ip_be: u32) -> str {
+    let b0 = ip_be & 0xff
+    let b1 = (ip_be >> 8) & 0xff
+    let b2 = (ip_be >> 16) & 0xff
+    let b3 = (ip_be >> 24) & 0xff
+    "${b0}.${b1}.${b2}.${b3}"
+}
+
+@overflow(wrap)
+pub fn fnv1a_step(hash: u64, data: [u8]) -> u64 {
+    let h = hash
+    let prime: u64 = 1099511628211
+    let i: u64 = 0
+    let n = data.len()
+    while i < n {
+        h = (h ^ data[i].to_u64()) * prime
+        i = i + 1
+    }
+    h
+}
+
+pub fn fnv1a_init() -> u64 {
+    14695981039346656037
+}
+
+pub fn drive_root_of(path: str) -> str {
+    if path.len() >= 2 && path.byte(1) == 58 {
+        let ch = path.byte(0)
+        let up = if ch >= 97 && ch <= 122 { ch - 32 } else { ch }
+        let b = std.bytes.Bytes.with_capacity(3)
+        b.push_byte(up)
+        b.push_byte(58)
+        b.push_byte(92)
+        try { b.to_str()? } catch { _ => "C:\\" }
+    } else {
+        "C:\\"
+    }
+}

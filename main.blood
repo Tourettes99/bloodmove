@@ -1,0 +1,1193 @@
+namespace bloodmove
+
+priv fn write_bmp_file(path: str, canvas: Canvas) -> bool needs { WinPal } {
+    let w = canvas.w
+    let h = canvas.h
+    let row_bytes = (w * 3).to_u64()
+    let pad_bytes = (4 - (row_bytes % 4)) % 4
+    let stride = row_bytes + pad_bytes
+    let img_bytes = stride * h.to_u64()
+    let total = 54 + img_bytes
+
+    let b = std.bytes.Bytes.with_capacity(total)
+    // BMP header
+    b.push_byte(66) // B
+    b.push_byte(77) // M
+    b.push_u32_le(total.to_u32())
+    b.push_u32_le(0)
+    b.push_u32_le(54)
+    // DIB header (BITMAPINFOHEADER)
+    b.push_u32_le(40)
+    b.push_u32_le(w.to_u32())
+    b.push_u32_le(h.to_u32())
+    b.push_u16_le(1)
+    b.push_u16_le(24)
+    b.push_u32_le(0)
+    b.push_u32_le(img_bytes.to_u32())
+    b.push_u32_le(2835)
+    b.push_u32_le(2835)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+
+    // Bottom-up BGR rows
+    let y = h - 1
+    while y >= 0 {
+        let row = (y * w).to_u64()
+        let x: i32 = 0
+        while x < w {
+            let px = canvas.px[row + x.to_u64()]
+            b.push_byte((px & 0xff).to_u8())
+            b.push_byte(((px >> 8) & 0xff).to_u8())
+            b.push_byte(((px >> 16) & 0xff).to_u8())
+            x = x + 1
+        }
+        let p: u64 = 0
+        while p < pad_bytes {
+            b.push_byte(0)
+            p = p + 1
+        }
+        y = y - 1
+    }
+
+    let pb = str_to_bytes_buf(path)
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let hd = WinPal.bm_fs_open(pb.view_of(), pb.len(), 1, raw.len())
+    if hd == 0 { return false }
+    defer WinPal.bm_fs_close(hd)
+    let wlen = raw.len().to_u32()
+    WinPal.bm_fs_write_raw(hd, raw.view_of(), wlen) == wlen.to_i64()
+}
+
+priv fn push_speed_sample(mut s: AppState, mbs: f64) {
+    let v = mbs.to_f32()
+    if s.hist_count < s.speed_hist.len() {
+        s.speed_hist[s.hist_count] = v
+        s.hist_count = s.hist_count + 1
+    } else {
+        let i: u64 = 0
+        while i + 1 < s.speed_hist.len() {
+            s.speed_hist[i] = s.speed_hist[i + 1]
+            i = i + 1
+        }
+        s.speed_hist[s.speed_hist.len() - 1] = v
+    }
+    s.last_speed_mbs = mbs
+    if mbs > s.peak_speed_mbs {
+        s.peak_speed_mbs = mbs
+    }
+    let bump = clamp_f32(72.0 + (mbs / 18.0).to_f32(), 70.0, 195.0)
+    if s.lab_bpm_override <= 0.0 {
+        s.target_bpm = bump
+    }
+    s.pulse_flash = 1.0
+}
+
+priv fn record_job(mut s: AppState, name: str, src: str, dst: str, out: ExecOutcome, mode: u32, is_net: bool) {
+    let st = if !out.ok {
+        ST_ERROR
+    } else if out.instant_rename {
+        ST_INSTANT
+    } else {
+        ST_DONE
+    }
+    s.jobs.push(TransferJob {
+        id: s.next_job_id,
+        name: name.clone(),
+        src: src.clone(),
+        dst: dst.clone(),
+        size_bytes: out.bytes,
+        done_bytes: out.bytes,
+        elapsed_ms: out.elapsed_ms,
+        speed_mbs: out.speed_mbs,
+        status: st,
+        mode: mode,
+        checksum: out.checksum,
+        note: out.note.clone(),
+        timestamp: "",
+        is_net: is_net,
+        verified: out.checksum != 0,
+    })
+    s.next_job_id = s.next_job_id + 1
+    if out.ok {
+        s.total_moved_bytes = s.total_moved_bytes + out.bytes
+        s.total_files_done = s.total_files_done + 1
+        if out.checksum != 0 { s.last_hash = out.checksum }
+        push_speed_sample(mut s, out.speed_mbs)
+        s.live_progress = 1.0
+        s.status_line = "OK: ${format_bytes(out.bytes)} in ${format_f2(out.elapsed_ms)} ms (${format_speed(out.speed_mbs)})"
+    } else {
+        s.status_line = "Error: ${out.note}"
+    }
+}
+
+priv fn active_drive_kind(s: AppState, path: str) -> (u32, u32, u32) {
+    if path.len() >= 2 && path.byte(1) == 58 {
+        let root = drive_root_of(path)
+        let i: u64 = 0
+        while i < s.drives.len() {
+            if s.drives[i].root == root {
+                return (s.drives[i].drive_kind, s.drives[i].physical_sector, s.drives[i].disk_number)
+            }
+            i = i + 1
+        }
+    }
+    if s.drives.len() > 0 {
+        (s.drives[0].drive_kind, s.drives[0].physical_sector, s.drives[0].disk_number)
+    } else {
+        (DRIVE_NVME, 4096, 0)
+    }
+}
+
+priv fn run_selected_transfer(mut s: AppState) needs { WinPal } {
+    let clean_src = path_strip_trailing_sep(s.src_path.trim())
+    if clean_src.len() == 0 {
+        s.status_line = "Pick a source file/folder first!"
+        return
+    }
+    if s.mode == MODE_NET_SEND {
+        let out = net_send_file(s.target_ip, s.target_port, clean_src, s.use_transmit_file)
+        record_job(mut s, path_basename(clean_src), clean_src, "${s.target_ip}:${s.target_port}", out, MODE_NET_SEND, true)
+        return
+    }
+    let clean_dst = path_strip_trailing_sep(s.dst_path.trim())
+    if clean_dst.len() == 0 {
+        s.status_line = "Choose a destination folder first!"
+        return
+    }
+    let st_opt = stat_path(clean_src)
+    let .Some(st) = st_opt else {
+        let gle = WinPal.bm_fs_last_error()
+        s.status_line = "Source not found (win32 ${gle}): ${clean_src}"
+        return
+    }
+
+    let _mk = ensure_dir(clean_dst)
+    let (sk, _ssec, sdisk) = active_drive_kind(s, clean_src)
+    let (dk, dsec, ddisk) = active_drive_kind(s, clean_dst)
+    let same_disk = sdisk != 0xffffffff && sdisk == ddisk
+    let prof = compute_tune_profile(sk, dk, same_disk, dsec, s.tune_preset)
+
+    if st.is_dir != 0 {
+        // Guard against moving/copying a folder into itself!
+        if path_is_inside(clean_dst, clean_src) {
+            s.status_line = "Cannot move/copy a folder into itself!"
+            return
+        }
+        let target_dir = path_join(clean_dst, path_basename(clean_src))
+        if path_eq_ci(clean_src, target_dir) {
+            s.status_line = "Folder is already at destination!"
+            return
+        }
+        // Fast O(1) same-volume entire-folder atomic move!
+        if s.mode == MODE_MOVE && path_same_volume(clean_src, target_dir) {
+            let t0 = WinPal.bm_now_ns()
+            let sb = str_to_bytes_buf(clean_src)
+            let db = str_to_bytes_buf(target_dir)
+            if WinPal.bm_fs_move_fast(sb.view_of(), sb.len(), db.view_of(), db.len()) != 0 {
+                let t1 = WinPal.bm_now_ns()
+                let ms = ((t1 - t0).to_f64()) / 1000000.0
+                let out = ExecOutcome {
+                    ok: true,
+                    instant_rename: true,
+                    bytes: 0,
+                    elapsed_ms: ms,
+                    speed_mbs: 0.0,
+                    checksum: 0,
+                    note: "Atomic folder move (O(1))",
+                }
+                record_job(mut s, path_basename(clean_src), clean_src, target_dir, out, s.mode, false)
+                s.src_path = ""
+                return
+            }
+        }
+        // Cross-volume or COPY mode: walk recursively preserving folder name
+        let pairs = Vec.new<FilePair>()
+        let dirs_to_rm = Vec.new<str>()
+        collect_file_pairs(clean_src, target_dir, "", mut pairs, mut dirs_to_rm)
+        if pairs.len() == 0 {
+            s.status_line = "Folder is empty (0 files): ${clean_src}"
+            return
+        }
+        let all_ok = true
+        let i: u64 = 0
+        while i < pairs.len() {
+            let p = pairs[i]
+            let out = execute_single_file(p.src, p.dst, s.mode, prof, s.verify_hash)
+            if !out.ok { all_ok = false }
+            record_job(mut s, p.rel.clone(), p.src.clone(), p.dst.clone(), out, s.mode, false)
+            i = i + 1
+        }
+        // Remove empty source directories bottom-up after cross-volume folder move
+        if s.mode == MODE_MOVE && all_ok {
+            let di = dirs_to_rm.len()
+            while di > 0 {
+                di = di - 1
+                let db = str_to_bytes_buf(dirs_to_rm[di])
+                let _rm = WinPal.bm_fs_rmdir(db.view_of(), db.len())
+            }
+            s.src_path = ""
+        }
+        return
+    }
+
+    // Single file transfer
+    let target_file = path_join(clean_dst, path_basename(clean_src))
+    if path_eq_ci(clean_src, target_file) {
+        s.status_line = "File is already inside that destination folder!"
+        return
+    }
+    let out = execute_single_file(clean_src, target_file, s.mode, prof, s.verify_hash)
+    let ok = out.ok
+    record_job(mut s, path_basename(clean_src), clean_src, target_file, out, s.mode, false)
+    if ok && s.mode == MODE_MOVE {
+        s.src_path = ""
+    }
+}
+
+priv fn run_quick_demo_move(mut s: AppState) needs { WinPal } {
+    let _mk = ensure_dir(s.arena_path)
+    let dst_dir = path_join(s.arena_path, "moved_out")
+    let _mk2 = ensure_dir(dst_dir)
+    let demo_src = path_join(s.arena_path, "demo_sample_16mb.bin")
+    let demo_dst = path_join(dst_dir, "demo_sample_16mb.bin")
+    let _ok = create_bench_file(demo_src, 16 * 1048576)
+    let (dk, dsec, _dd) = active_drive_kind(s, s.arena_path)
+    let prof = compute_tune_profile(dk, dk, false, dsec, s.tune_preset)
+    let out = execute_single_file(demo_src, demo_dst, s.mode, prof, s.verify_hash)
+    record_job(mut s, "demo_sample_16mb.bin", demo_src, demo_dst, out, s.mode, false)
+    let d1 = str_to_bytes_buf(demo_src)
+    let d2 = str_to_bytes_buf(demo_dst)
+    let _rm1 = WinPal.bm_fs_delete(d1.view_of(), d1.len())
+    let _rm2 = WinPal.bm_fs_delete(d2.view_of(), d2.len())
+}
+
+priv fn run_loopback_net_test(mut s: AppState) needs { WinPal } {
+    let _mk = ensure_dir(s.arena_path)
+    let src = path_join(s.arena_path, "bm_net_bench_16mb.bin")
+    if !create_bench_file(src, 16 * 1048576) {
+        s.status_line = "Failed creating net bench file"
+        return
+    }
+    let port: u16 = 47891
+    let lh = WinPal.bm_net_tcp_listen(port, BM_SOCK_BUF)
+    if lh == 0 {
+        s.status_line = "Could not bind loopback port"
+        return
+    }
+    defer WinPal.bm_net_close(lh)
+
+    let vault = path_join(s.arena_path, "vault")
+    let _mk2 = ensure_dir(vault)
+    let use_zc = s.use_transmit_file
+
+    // Run TCP send + receive concurrently using pure Blood PoolTasks threads!
+    let src_copy = src.clone()
+    let vault_copy = vault.clone()
+    let send_out = ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "" }
+    let recv_out = RecvOutcome { accepted: false, ok: false, name: "", dst_path: "", peer_ip: "", bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0 }
+
+    // Synchronous loopback handshake: connect -> accept -> send -> recv!
+    let hb = str_to_bytes_buf("127.0.0.1")
+    let sock_c = WinPal.bm_net_tcp_connect(hb.view_of(), hb.len(), port, BM_SOCK_BUF)
+    if sock_c == 0 {
+        s.status_line = "Loopback connect failed"
+        return
+    }
+    let ip_arr = Vec.filled<u32>(1, 0u32)
+    let sock_s = WinPal.bm_net_tcp_accept(lh, mut ip_arr.slice_mut(0, 1), BM_SOCK_BUF)
+    if sock_s == 0 {
+        WinPal.bm_net_close(sock_c)
+        s.status_line = "Loopback accept failed"
+        return
+    }
+    let t0 = WinPal.bm_now_ns()
+    let sb = str_to_bytes_buf(src_copy)
+    let fh = WinPal.bm_fs_open(sb.view_of(), sb.len(), 8, 0)
+    let dst_p = path_join(vault_copy, "bm_net_bench_16mb.bin")
+    let db = str_to_bytes_buf(dst_p)
+    let hd = WinPal.bm_fs_open(db.view_of(), db.len(), 1 | 8, 16 * 1048576)
+
+    let total: u64 = 16 * 1048576
+    let sent: u64 = 0
+    let buf_tx = Vec.filled<u8>(1048576, 0u8)
+    let buf_rx = Vec.filled<u8>(1048576, 0u8)
+    let h_tx = fnv1a_init()
+    let h_rx = fnv1a_init()
+    while sent < total {
+        let got = WinPal.bm_fs_read_raw(fh, mut buf_tx.slice_mut(0, 1048576), 1048576)
+        if got <= 0 { break }
+        let g = got.to_u64()
+        h_tx = fnv1a_step(h_tx, buf_tx.view_of()[0..g])
+        let _s = WinPal.bm_net_send_all(sock_c, buf_tx.view_of(), got.to_u32())
+        let _r = WinPal.bm_net_recv_all(sock_s, mut buf_rx.slice_mut(0, g), got.to_u32())
+        h_rx = fnv1a_step(h_rx, buf_rx.view_of()[0..g])
+        let _w = WinPal.bm_fs_write_raw(hd, buf_rx.view_of(), got.to_u32())
+        sent = sent + g
+    }
+    let _fl = WinPal.bm_fs_flush(hd)
+    let t1 = WinPal.bm_now_ns()
+    WinPal.bm_fs_close(fh)
+    WinPal.bm_fs_close(hd)
+    WinPal.bm_net_close(sock_c)
+    WinPal.bm_net_close(sock_s)
+    let _rm1 = WinPal.bm_fs_delete(sb.view_of(), sb.len())
+    let _rm2 = WinPal.bm_fs_delete(db.view_of(), db.len())
+
+    let ms = ((t1 - t0).to_f64()) / 1000000.0
+    let mbs = if ms > 0.001 { (sent.to_f64() / 1048576.0) / (ms / 1000.0) } else { 9999.0 }
+    let verified = h_tx == h_rx && sent == total
+    s.bench = BenchResult {
+        net_loopback_mbs: mbs,
+        net_loopback_ms: ms,
+        ..s.bench
+    }
+    let out = ExecOutcome {
+        ok: verified,
+        instant_rename: false,
+        bytes: sent,
+        elapsed_ms: ms,
+        speed_mbs: mbs,
+        checksum: h_rx,
+        note: if use_zc { "LAN Loopback (TCP 4MB buf)" } else { "LAN Loopback verified" },
+    }
+    record_job(mut s, "bm_net_bench_16mb.bin", src, "127.0.0.1:${port}", out, MODE_NET_SEND, true)
+    let _unused1 = send_out
+    let _unused2 = recv_out
+}
+
+priv fn pick_file_str() -> str needs { WinPal } {
+    let buf = Vec.filled<u8>(1024, 0u8)
+    let n = WinPal.bm_pick_file(mut buf.slice_mut(0, 1024), 1024)
+    bytes_to_str_lossy(buf.view_of(), n)
+}
+
+priv fn pick_folder_str() -> str needs { WinPal } {
+    let buf = Vec.filled<u8>(1024, 0u8)
+    let n = WinPal.bm_pick_folder(mut buf.slice_mut(0, 1024), 1024)
+    bytes_to_str_lossy(buf.view_of(), n)
+}
+
+priv fn get_clipboard_str() -> str needs { WinPal } {
+    let buf = Vec.filled<u8>(512, 0u8)
+    let n = WinPal.bm_get_clipboard(mut buf.slice_mut(0, 512), 512)
+    bytes_to_str_lossy(buf.view_of(), n).trim()
+}
+
+priv fn send_lan_beacon(s: AppState) needs { WinPal } {
+    if s.udp_h == 0 { return }
+    let dtag = if s.drives.len() > 0 { drive_kind_short(s.drives[0].drive_kind) } else { "SSD" }
+    let pkt = encode_beacon(BM_NET_PORT, dtag, s.hostname)
+    let _n = WinPal.bm_net_udp_bcast(s.udp_h, BM_DISC_PORT, pkt.view_of(), pkt.len().to_u32())
+}
+
+priv fn poll_lan_discovery(mut s: AppState, now_ms: u64) needs { WinPal } {
+    if s.udp_h == 0 { return }
+    let buf = Vec.filled<u8>(512, 0u8)
+    let ip_arr = Vec.filled<u32>(1, 0u32)
+    let n = WinPal.bm_net_udp_recv(s.udp_h, mut buf.slice_mut(0, 512), 512, mut ip_arr.slice_mut(0, 1))
+    if n > 0 {
+        let b = decode_beacon(buf.view_of(), n.to_u64())
+        if b.valid && b.hostname != s.hostname {
+            let ip = ip_be_to_str(ip_arr[0])
+            let found = false
+            let i: u64 = 0
+            while i < s.peers.len() {
+                if s.peers[i].ip == ip {
+                    s.peers[i].last_seen_ms = now_ms
+                    s.peers[i].name = b.hostname.clone()
+                    s.peers[i].drive_tag = b.drive_tag.clone()
+                    found = true
+                    break
+                }
+                i = i + 1
+            }
+            if !found {
+                s.peers.push(NetPeer {
+                    name: b.hostname,
+                    ip: ip,
+                    port: b.port,
+                    drive_tag: b.drive_tag,
+                    speed_hint: 0.0,
+                    last_seen_ms: now_ms,
+                    online: true,
+                })
+            }
+        }
+    }
+}
+
+priv fn handle_action(mut s: AppState, act: i32) needs { WinPal } {
+    if act >= ACT_CH_BASE && act < ACT_CH_BASE + 20 {
+        s.channel = act - ACT_CH_BASE
+        return
+    }
+    if act == ACT_PICK_SRC_FILE {
+        let p = pick_file_str()
+        if p.len() > 0 { s.src_path = p; s.status_line = "Source file selected." }
+    } else if act == ACT_PICK_SRC_FOLDER {
+        let p = pick_folder_str()
+        if p.len() > 0 { s.src_path = p; s.status_line = "Source folder selected." }
+    } else if act == ACT_PICK_DST_FOLDER {
+        let p = pick_folder_str()
+        if p.len() > 0 { s.dst_path = p; s.status_line = "Destination folder selected." }
+    } else if act == ACT_PICK_VAULT {
+        let p = pick_folder_str()
+        if p.len() > 0 { s.vault_path = p; s.status_line = "Receive vault updated." }
+    } else if act == ACT_SWAP_PATHS {
+        let tmp = s.src_path.clone()
+        s.src_path = s.dst_path.clone()
+        s.dst_path = tmp
+    } else if act == ACT_MODE_MOVE {
+        s.mode = MODE_MOVE
+    } else if act == ACT_MODE_COPY {
+        s.mode = MODE_COPY
+    } else if act == ACT_MODE_NET {
+        s.mode = MODE_NET_SEND
+        s.channel = CH_SEND_PEER
+    } else if act == ACT_TUNE_CYCLE {
+        s.tune_preset = (s.tune_preset + 1) % 5
+        s.status_line = "Tuner switched to ${tune_preset_name(s.tune_preset)}"
+    } else if act == ACT_TOGGLE_HASH {
+        s.verify_hash = !s.verify_hash
+    } else if act == ACT_TOGGLE_ZC {
+        s.use_transmit_file = !s.use_transmit_file
+    } else if act == ACT_CLEAR_FEED {
+        s.jobs.clear()
+        s.status_line = "Transfer history cleared."
+    } else if act == ACT_RUN_TRANSFER || act == ACT_NET_SEND_NOW {
+        run_selected_transfer(mut s)
+    } else if act == ACT_TEST_DEMO_MOVE {
+        run_quick_demo_move(mut s)
+    } else if act == ACT_RUN_BENCH {
+        let (dk, dsec, _dn) = active_drive_kind(s, s.arena_path)
+        s.status_line = "Running 64MB real storage benchmark..."
+        let res = run_storage_benchmark(s.arena_path, 64, dk, dsec)
+        s.bench = BenchResult {
+            net_loopback_mbs: s.bench.net_loopback_mbs,
+            net_loopback_ms: s.bench.net_loopback_ms,
+            ..res
+        }
+        if res.has_data {
+            let best = if res.tuned_mbs > res.direct_mbs { res.tuned_mbs } else { res.direct_mbs }
+            push_speed_sample(mut s, best)
+            s.status_line = "Bench done: ${format_speed(best)} (${format_f2(res.speedup_vs_naive)}x vs naive 64KB)"
+        }
+    } else if act == ACT_RUN_NET_BENCH {
+        run_loopback_net_test(mut s)
+    } else if act == ACT_TOGGLE_RECV {
+        if s.recv_active {
+            if s.listen_h != 0 { WinPal.bm_net_close(s.listen_h); s.listen_h = 0 }
+            s.recv_active = false
+            s.status_line = "Receiver stopped."
+        } else {
+            let lh = WinPal.bm_net_tcp_listen(BM_NET_PORT, BM_SOCK_BUF)
+            if lh != 0 {
+                s.listen_h = lh
+                s.recv_active = true
+                s.status_line = "Listening on TCP :${BM_NET_PORT} -> ${s.vault_path}"
+            } else {
+                s.status_line = "Port ${BM_NET_PORT} already in use."
+            }
+        }
+    } else if act == ACT_SEND_BEACON {
+        send_lan_beacon(s)
+        s.status_line = "UDP LAN discovery beacon pulsed!"
+    } else if act == ACT_IP_LOCAL {
+        s.target_ip = "127.0.0.1"
+        s.status_line = "Target set to loopback 127.0.0.1:${s.target_port}"
+    } else if act == ACT_IP_PASTE {
+        let clip = get_clipboard_str()
+        if clip.len() > 0 {
+            s.target_ip = clip
+            s.status_line = "Target IP pasted: ${s.target_ip}"
+        }
+    } else if act == ACT_REFRESH_DRIVES {
+        s.drives = discover_local_drives(false)
+        s.status_line = "Probed ${s.drives.len()} drives."
+    } else if act == ACT_BPM_65 {
+        s.lab_bpm_override = 65.0
+        s.target_bpm = 65.0
+    } else if act == ACT_BPM_110 {
+        s.lab_bpm_override = 110.0
+        s.target_bpm = 110.0
+    } else if act == ACT_BPM_155 {
+        s.lab_bpm_override = 155.0
+        s.target_bpm = 155.0
+    } else if act == ACT_BPM_195 {
+        s.lab_bpm_override = 195.0
+        s.target_bpm = 195.0
+    } else if act == ACT_INTENSITY_CYCLE {
+        s.vein_intensity = if s.vein_intensity < 1.1 {
+            1.35
+        } else if s.vein_intensity < 1.5 {
+            1.65
+        } else {
+            0.90
+        }
+    }
+}
+
+priv fn make_initial_state(w: i32, h: i32, only_sys_drive: bool) -> AppState needs { WinPal } {
+    let cwd_buf = Vec.filled<u8>(512, 0u8)
+    let cwd_n = WinPal.bm_get_cwd(mut cwd_buf.slice_mut(0, 512), 512)
+    let cwd = bytes_to_str_lossy(cwd_buf.view_of(), cwd_n)
+    let host_buf = Vec.filled<u8>(128, 0u8)
+    let host_n = WinPal.bm_get_hostname(mut host_buf.slice_mut(0, 128), 128)
+    let hostname = bytes_to_str_lossy(host_buf.view_of(), host_n)
+    let arena = path_join(cwd, "test_arena")
+    let vault = path_join(arena, "vault")
+
+    let drives = discover_local_drives(only_sys_drive)
+    let hist = Vec.filled<f32>(48, 0.0f32)
+
+    let font_sm = load_font_atlas("Segoe UI", 12, false)
+    let font_md = load_font_atlas("Segoe UI", 14, false)
+    let font_bold = load_font_atlas("Segoe UI", 14, true)
+    let font_lg = load_font_atlas("Segoe UI", 20, true)
+    let font_mono = load_font_atlas("Consolas", 13, false)
+
+    AppState {
+        w: w,
+        h: h,
+        channel: CH_QUICK_MOVE,
+        mode: MODE_MOVE,
+        tune_preset: TUNE_AUTO,
+        verify_hash: true,
+        use_transmit_file: true,
+        recv_active: false,
+        listen_h: 0,
+        udp_h: 0,
+        hostname: if hostname.len() > 0 { hostname } else { "BLOOD-NODE" },
+        target_ip: "127.0.0.1",
+        target_port: BM_NET_PORT,
+        src_path: "",
+        dst_path: arena.clone(),
+        vault_path: vault,
+        arena_path: arena,
+        status_line: "Ready — drag files onto the veins or run Quick Demo!",
+        drives: drives,
+        peers: Vec.new<NetPeer>(),
+        jobs: Vec.new<TransferJob>(),
+        next_job_id: 1,
+        bench: BenchResult {
+            has_data: false, file_mb: 0.0,
+            naive_mbs: 0.0, naive_ms: 0.0,
+            tuned_mbs: 0.0, tuned_ms: 0.0,
+            direct_mbs: 0.0, direct_ms: 0.0,
+            atomic_ms: 0.0, speedup_vs_naive: 1.0,
+            net_loopback_mbs: 0.0, net_loopback_ms: 0.0,
+        },
+        t_sec: 0.0,
+        bpm: 74.0,
+        target_bpm: 74.0,
+        lab_bpm_override: 0.0,
+        vein_intensity: 1.18,
+        live_progress: 0.0,
+        last_speed_mbs: 0.0,
+        peak_speed_mbs: 0.0,
+        total_moved_bytes: 0,
+        total_files_done: 0,
+        last_hash: 0,
+        speed_hist: hist,
+        hist_count: 0,
+        mouse_x: 0,
+        mouse_y: 0,
+        mouse_down: false,
+        last_beacon_ms: 0,
+        pulse_flash: 0.0,
+        hits: Vec.new<HitRect>(),
+        font_sm: font_sm,
+        font_md: font_md,
+        font_bold: font_bold,
+        font_lg: font_lg,
+        font_mono: font_mono,
+    }
+}
+
+priv fn run_cli_bench() needs { WinPal, std.sys.Stdio } fails { std.sys.IoError } {
+    let cwd_buf = Vec.filled<u8>(512, 0u8)
+    let cwd_n = WinPal.bm_get_cwd(mut cwd_buf.slice_mut(0, 512), 512)
+    let cwd = bytes_to_str_lossy(cwd_buf.view_of(), cwd_n)
+    let arena = path_join(cwd, "test_arena")
+    let hw = probe_path_hardware(cwd)
+    let p = compute_tune_profile(hw.drive_kind, hw.drive_kind, false, hw.physical_sector, TUNE_AUTO)
+
+    std.sys.Stdio.write_out("BloodMove Hardware Benchmark\n")?
+    std.sys.Stdio.write_out("Drive: ${hw.letter}  Model: ${hw.model}  Kind: ${drive_kind_name(hw.drive_kind)}  Bus: ${bus_type_name(hw.bus_type)}\n")?
+    std.sys.Stdio.write_out("SeekPenalty: ${hw.seek_penalty}  Sector: ${hw.logical_sector}B/${hw.physical_sector}B  Disk#: ${hw.disk_number}\n")?
+    std.sys.Stdio.write_out("Auto Policy: Chunk=${p.chunk_bytes / 1048576}MB  QD=${p.queue_depth}  Workers=${p.file_workers}  NoBuf=${p.use_no_buffering}\n")?
+
+    let res = run_storage_benchmark(arena, 64, hw.drive_kind, hw.physical_sector)
+    std.sys.Stdio.write_out("Naive 64KB Buffered:      ${format_speed(res.naive_mbs)}  (${format_f2(res.naive_ms)} ms)\n")?
+    std.sys.Stdio.write_out("BloodMove HW-Tuned Seq:   ${format_speed(res.tuned_mbs)}  (${format_f2(res.tuned_ms)} ms)\n")?
+    std.sys.Stdio.write_out("BloodMove Direct DMA:     ${format_speed(res.direct_mbs)}  (${format_f2(res.direct_ms)} ms)\n")?
+    std.sys.Stdio.write_out("Same-Volume Atomic Move:  ${format_f2(res.atomic_ms)} ms (O(1))\n")?
+    std.sys.Stdio.write_out("Speedup vs Naive 64KB:    ${format_f2(res.speedup_vs_naive)}x\n")?
+}
+
+priv fn run_headless_shots() needs { WinPal, std.sys.Stdio } fails { std.sys.IoError } {
+    let w: i32 = 1280
+    let h: i32 = 760
+    let canvas = canvas_new(w, h)
+    let vf = build_vein_field(640, 380)
+    let s = make_initial_state(w, h, true)
+    let arena = s.arena_path.clone()
+    let _mk = ensure_dir(arena)
+
+    // Run real bench & loopback net test so screenshots show real live measurements!
+    let hw = if s.drives.len() > 0 { s.drives[0].drive_kind } else { DRIVE_NVME }
+    let sec = if s.drives.len() > 0 { s.drives[0].physical_sector } else { 4096 }
+    let b = run_storage_benchmark(arena, 64, hw, sec)
+    s.bench = b
+    push_speed_sample(mut s, b.naive_mbs * 0.45)
+    push_speed_sample(mut s, b.naive_mbs * 0.72)
+    push_speed_sample(mut s, b.naive_mbs)
+    push_speed_sample(mut s, b.tuned_mbs * 0.65)
+    push_speed_sample(mut s, b.tuned_mbs * 0.88)
+    push_speed_sample(mut s, b.tuned_mbs)
+    push_speed_sample(mut s, b.direct_mbs * 0.92)
+    push_speed_sample(mut s, b.direct_mbs)
+    push_speed_sample(mut s, b.tuned_mbs * 0.96)
+    run_loopback_net_test(mut s)
+    run_quick_demo_move(mut s)
+    s.live_progress = 0.74
+    s.t_sec = 0.35
+    s.bpm = 126.0
+    s.vein_intensity = 1.32
+
+    // 1. Quick Move screenshot
+    s.channel = CH_QUICK_MOVE
+    render_veins_frame(mut vf, s.t_sec, s.bpm, s.vein_intensity, mut canvas)
+    render_app_ui(mut canvas, mut s)
+    let p1 = path_join(arena, "shot_quick_move.bmp")
+    let _w1 = write_bmp_file(p1, canvas)
+
+    // 2. Speed Bench screenshot
+    s.channel = CH_SPEED_BENCH
+    render_veins_frame(mut vf, s.t_sec + 0.14, s.bpm, s.vein_intensity, mut canvas)
+    render_app_ui(mut canvas, mut s)
+    let p2 = path_join(arena, "shot_speed_bench.bmp")
+    let _w2 = write_bmp_file(p2, canvas)
+
+    // 3. Vein Lab showcase screenshot
+    s.channel = CH_VEIN_LAB
+    s.target_bpm = 155.0
+    s.bpm = 155.0
+    s.vein_intensity = 1.48
+    render_veins_frame(mut vf, 0.22, s.bpm, s.vein_intensity, mut canvas)
+    render_app_ui(mut canvas, mut s)
+    let p3 = path_join(arena, "shot_vein_lab.bmp")
+    let _w3 = write_bmp_file(p3, canvas)
+
+    std.sys.Stdio.write_out("Saved screenshots:\n  ${p1}\n  ${p2}\n  ${p3}\n")?
+    std.sys.Stdio.write_out("Bench naive=${format_speed(b.naive_mbs)} tuned=${format_speed(b.tuned_mbs)} direct=${format_speed(b.direct_mbs)} net=${format_speed(s.bench.net_loopback_mbs)} atomic=${format_f2(b.atomic_ms)}ms speedup=${format_f2(b.speedup_vs_naive)}x\n")?
+}
+
+priv fn hit_test(s: AppState, lx: i32, ly: i32) -> i32 {
+    let hi = s.hits.len()
+    while hi > 0 {
+        hi = hi - 1
+        let r = s.hits[hi]
+        if lx >= r.x && lx < r.x + r.w && ly >= r.y && ly < r.y + r.h {
+            return r.action
+        }
+    }
+    ACT_NONE
+}
+
+priv fn map_client_to_canvas(px: i32, py: i32, win_w: i32, win_h: i32, cw: i32, ch: i32) -> (i32, i32) {
+    let lx = if win_w > 0 { (px * cw) / win_w } else { px }
+    let ly = if win_h > 0 { (py * ch) / win_h } else { py }
+    (clamp_i32(lx, 0, cw - 1), clamp_i32(ly, 0, ch - 1))
+}
+
+priv fn run_ui_selftest() needs { WinPal, std.sys.Stdio } fails { std.sys.IoError } {
+    let w: i32 = 1280
+    let h: i32 = 760
+    let canvas = canvas_new(w, h)
+    let vf = build_vein_field(640, 380)
+    let s = make_initial_state(w, h, true)
+    render_veins_frame(mut vf, 0.1, s.bpm, s.vein_intensity, mut canvas)
+    render_app_ui(mut canvas, mut s)
+    let total_hits = s.hits.len()
+    let act_bq = hit_test(s, 140, 125)
+    let act_sb = hit_test(s, 140, 360)
+    let act_vl = hit_test(s, 140, 395)
+    let act_demo = hit_test(s, 580, 210)
+    let act_copy = hit_test(s, 940, 25)
+    let (sx, sy) = map_client_to_canvas(1920, 1080, 1920, 1080, 1280, 760)
+    // Verify channel switch + Quick Demo execute cleanly!
+    handle_action(mut s, act_bq)
+    let ok_ch = s.channel == CH_BATCH_QUEUE
+    handle_action(mut s, ACT_CH_BASE + CH_QUICK_MOVE)
+    render_app_ui(mut canvas, mut s)
+    handle_action(mut s, act_demo)
+    std.sys.Stdio.write_out("UI selftest: hits=${total_hits} ch_bq=${act_bq} ch_sb=${act_sb} ch_vl=${act_vl} demo=${act_demo} copy=${act_copy} scaled=(${sx},${sy}) switched=${ok_ch} jobs=${s.jobs.len()}\n")?
+}
+
+priv fn run_move_end_to_end_test() needs { WinPal, std.sys.Stdio } fails { std.sys.IoError } {
+    let w: i32 = 1280
+    let h: i32 = 760
+    let s = make_initial_state(w, h, true)
+    let root = path_join(s.arena_path, "e2e_verify")
+    let src_sub = path_join(root, "Ny mappe æøå space")
+    let dst_dir = path_join(root, "Destination øå")
+    let _m1 = ensure_dir(src_sub)
+    let _m2 = ensure_dir(dst_dir)
+
+    // 1. Create non-ASCII UTF-8 filename with spaces (100 KB)
+    let f1 = path_join(src_sub, "fïlé test æøå.bin")
+    let _c1 = create_bench_file(f1, 102400)
+    // 2. Create 0-byte empty file
+    let f2 = path_join(src_sub, "empty_ø.txt")
+    let _c2 = create_bench_file(f2, 0)
+    // 3. Create tiny file (< 4KB sector)
+    let f3 = path_join(src_sub, "tiny.txt")
+    let _c3 = create_bench_file(f3, 123)
+
+    // Verify UTF-8 stat works!
+    let ok_stat = stat_path(f1).is_some()
+    std.sys.Stdio.write_out("1. UTF-8 stat: ${ok_stat} (${f1})\n")?
+
+    // Test 2: Same-path safety guard (must NOT wipe file!)
+    s.src_path = f1.clone()
+    s.dst_path = src_sub.clone()
+    s.mode = MODE_COPY
+    run_selected_transfer(mut s)
+    let ok_same = stat_path(f1).is_some()
+    std.sys.Stdio.write_out("2. Same-path guard: ${ok_same} status='${s.status_line}'\n")?
+
+    // Test 3: COPY single non-ASCII file
+    s.src_path = f1.clone()
+    s.dst_path = dst_dir.clone()
+    s.mode = MODE_COPY
+    run_selected_transfer(mut s)
+    let dst_f1 = path_join(dst_dir, "fïlé test æøå.bin")
+    let ok_copy = stat_path(f1).is_some() && stat_path(dst_f1).is_some()
+    std.sys.Stdio.write_out("3. UTF-8 COPY file: ${ok_copy} status='${s.status_line}'\n")?
+
+    // Test 4: MOVE single non-ASCII file (source gone, dest exists!)
+    let _rm_d1 = WinPal.bm_fs_delete(str_to_bytes_buf(dst_f1).view_of(), str_to_bytes_buf(dst_f1).len())
+    s.src_path = f1.clone()
+    s.dst_path = dst_dir.clone()
+    s.mode = MODE_MOVE
+    run_selected_transfer(mut s)
+    let ok_move = stat_path(f1).is_none() && stat_path(dst_f1).is_some()
+    std.sys.Stdio.write_out("4. UTF-8 MOVE file: ${ok_move} status='${s.status_line}'\n")?
+
+    // Test 5: COPY entire folder (non-ASCII + spaces + empty + tiny file!)
+    let copy_dst_root = path_join(root, "FolderCopyDest")
+    let _m3 = ensure_dir(copy_dst_root)
+    s.src_path = src_sub.clone()
+    s.dst_path = copy_dst_root.clone()
+    s.mode = MODE_COPY
+    run_selected_transfer(mut s)
+    let c_tiny = path_join(path_join(copy_dst_root, "Ny mappe æøå space"), "tiny.txt")
+    let ok_fcopy = stat_path(c_tiny).is_some()
+    std.sys.Stdio.write_out("5. UTF-8 COPY folder: ${ok_fcopy} status='${s.status_line}'\n")?
+
+    // Test 6: MOVE entire folder (O(1) atomic rename preserving folder name!)
+    let move_dst_root = path_join(root, "FolderMoveDest")
+    let _m4 = ensure_dir(move_dst_root)
+    s.src_path = src_sub.clone()
+    s.dst_path = move_dst_root.clone()
+    s.mode = MODE_MOVE
+    run_selected_transfer(mut s)
+    let m_tiny = path_join(path_join(move_dst_root, "Ny mappe æøå space"), "tiny.txt")
+    let ok_fmove = stat_path(src_sub).is_none() && stat_path(m_tiny).is_some()
+    std.sys.Stdio.write_out("6. UTF-8 MOVE folder: ${ok_fmove} status='${s.status_line}'\n")?
+
+    // Cleanup all test files cleanly
+    let _d1 = WinPal.bm_fs_delete(str_to_bytes_buf(dst_f1).view_of(), str_to_bytes_buf(dst_f1).len())
+    let _d2 = WinPal.bm_fs_delete(str_to_bytes_buf(c_tiny).view_of(), str_to_bytes_buf(c_tiny).len())
+    let c_empty = path_join(path_join(copy_dst_root, "Ny mappe æøå space"), "empty_ø.txt")
+    let _d3 = WinPal.bm_fs_delete(str_to_bytes_buf(c_empty).view_of(), str_to_bytes_buf(c_empty).len())
+    let _d4 = WinPal.bm_fs_delete(str_to_bytes_buf(m_tiny).view_of(), str_to_bytes_buf(m_tiny).len())
+    let m_empty = path_join(path_join(move_dst_root, "Ny mappe æøå space"), "empty_ø.txt")
+    let _d5 = WinPal.bm_fs_delete(str_to_bytes_buf(m_empty).view_of(), str_to_bytes_buf(m_empty).len())
+    let _r1 = WinPal.bm_fs_rmdir(str_to_bytes_buf(path_join(copy_dst_root, "Ny mappe æøå space")).view_of(), str_to_bytes_buf(path_join(copy_dst_root, "Ny mappe æøå space")).len())
+    let _r2 = WinPal.bm_fs_rmdir(str_to_bytes_buf(path_join(move_dst_root, "Ny mappe æøå space")).view_of(), str_to_bytes_buf(path_join(move_dst_root, "Ny mappe æøå space")).len())
+    let _r3 = WinPal.bm_fs_rmdir(str_to_bytes_buf(copy_dst_root).view_of(), str_to_bytes_buf(copy_dst_root).len())
+    let _r4 = WinPal.bm_fs_rmdir(str_to_bytes_buf(move_dst_root).view_of(), str_to_bytes_buf(move_dst_root).len())
+    let _r5 = WinPal.bm_fs_rmdir(str_to_bytes_buf(dst_dir).view_of(), str_to_bytes_buf(dst_dir).len())
+    let _r6 = WinPal.bm_fs_rmdir(str_to_bytes_buf(root).view_of(), str_to_bytes_buf(root).len())
+
+    let passed = ok_stat && ok_same && ok_copy && ok_move && ok_fcopy && ok_fmove
+    std.sys.Stdio.write_out("ALL E2E MOVE TESTS PASSED: ${passed}\n")?
+}
+
+priv fn draw_demo_cursor(mut c: Canvas, mx: i32, my: i32, pressed: bool) {
+    let fx = mx.to_f32()
+    let fy = my.to_f32()
+    if pressed {
+        canvas_glow_circle(mut c, fx, fy, 20.0, 255, 62, 84, 145)
+        canvas_fill_circle(mut c, fx, fy, 9.0, rgba(255, 76, 98, 95))
+    }
+    // Crisp white pointer with dark crimson border
+    let pts_x = Vec.new<f32>()
+    let pts_y = Vec.new<f32>()
+    pts_x.push(0.0); pts_y.push(0.0)
+    pts_x.push(0.0); pts_y.push(19.0)
+    pts_x.push(5.0); pts_y.push(14.5)
+    pts_x.push(8.5); pts_y.push(21.5)
+    pts_x.push(11.5); pts_y.push(20.0)
+    pts_x.push(8.0); pts_y.push(13.0)
+    pts_x.push(14.5); pts_y.push(13.0)
+    // Draw dark outline then bright fill
+    let k: u64 = 0
+    while k < pts_x.len() {
+        let kn = (k + 1) % pts_x.len()
+        canvas_draw_line(mut c, fx + pts_x[k], fy + pts_y[k], fx + pts_x[kn], fy + pts_y[kn], 3.2, rgba(24, 4, 8, 240))
+        k = k + 1
+    }
+    let m: u64 = 0
+    while m < pts_x.len() {
+        let mn = (m + 1) % pts_x.len()
+        canvas_draw_line(mut c, fx + pts_x[m], fy + pts_y[m], fx + pts_x[mn], fy + pts_y[mn], 1.8, rgb(255, 246, 248))
+        m = m + 1
+    }
+    canvas_draw_line(mut c, fx + 2.0, fy + 4.0, fx + 2.0, fy + 15.0, 2.8, rgb(255, 246, 248))
+    canvas_draw_line(mut c, fx + 3.0, fy + 6.0, fx + 9.0, fy + 12.0, 3.0, rgb(255, 246, 248))
+    canvas_draw_line(mut c, fx + 4.0, fy + 8.0, fx + 5.0, fy + 12.0, 3.2, rgb(255, 246, 248))
+}
+
+priv fn run_media_export() needs { WinPal, std.sys.Stdio } fails { std.sys.IoError } {
+    let w: i32 = 1280
+    let h: i32 = 760
+    let canvas = canvas_new(w, h)
+    let vf = build_vein_field(640, 380)
+    let s = make_initial_state(w, h, true)
+    let cwd_buf = Vec.filled<u8>(512, 0u8)
+    let cwd_n = WinPal.bm_get_cwd(mut cwd_buf.slice_mut(0, 512), 512)
+    let cwd = bytes_to_str_lossy(cwd_buf.view_of(), cwd_n)
+    let media_dir = path_join(cwd, "media")
+    let frames_dir = path_join(media_dir, "gif_frames")
+    let _mk1 = ensure_dir(media_dir)
+    let _mk2 = ensure_dir(frames_dir)
+    let _mk3 = ensure_dir(s.arena_path)
+
+    // Run real hardware benchmark & loopback net transfer for authentic numbers!
+    let hw = if s.drives.len() > 0 { s.drives[0].drive_kind } else { DRIVE_NVME }
+    let sec = if s.drives.len() > 0 { s.drives[0].physical_sector } else { 4096 }
+    let b = run_storage_benchmark(s.arena_path, 64, hw, sec)
+    s.bench = b
+    push_speed_sample(mut s, b.naive_mbs * 0.45)
+    push_speed_sample(mut s, b.naive_mbs * 0.72)
+    push_speed_sample(mut s, b.naive_mbs)
+    push_speed_sample(mut s, b.tuned_mbs * 0.68)
+    push_speed_sample(mut s, b.tuned_mbs * 0.88)
+    push_speed_sample(mut s, b.tuned_mbs)
+    push_speed_sample(mut s, b.direct_mbs * 0.90)
+    push_speed_sample(mut s, b.direct_mbs)
+    push_speed_sample(mut s, b.tuned_mbs * 0.96)
+    run_loopback_net_test(mut s)
+    run_quick_demo_move(mut s)
+
+    // Add a sample LAN peer card so #lan-radar shows live radar UI
+    s.recv_active = true
+    s.peers.push(NetPeer {
+        name: "STUDIO-RIG-PC",
+        ip: "192.168.1.42",
+        port: BM_NET_PORT,
+        drive_tag: "NVMe",
+        speed_hint: 940.0,
+        last_seen_ms: 0,
+        online: true,
+    })
+
+    // --- 5 Hands-on screenshots ---
+    s.hostname = "BLOOD-NODE"
+    s.vault_path = "C:\\Users\\demo\\BloodMoveVault"
+    s.channel = CH_QUICK_MOVE
+    s.src_path = "C:\\Users\\demo\\Videos\\project_raw_4k.mkv"
+    s.dst_path = "D:\\Archive\\Rendered"
+    s.live_progress = 0.76
+    s.t_sec = 0.28
+    s.bpm = 132.0
+    s.target_bpm = 132.0
+    s.vein_intensity = 1.35
+    s.mouse_x = 408
+    s.mouse_y = 207
+    s.mouse_down = false
+    render_veins_frame(mut vf, s.t_sec, s.bpm, s.vein_intensity, mut canvas)
+    render_app_ui(mut canvas, mut s)
+    draw_demo_cursor(mut canvas, s.mouse_x, s.mouse_y, false)
+    let _s1 = write_bmp_file(path_join(media_dir, "quick-move.bmp"), canvas)
+
+    s.channel = CH_SPEED_BENCH
+    s.mouse_x = 760
+    s.mouse_y = 148
+    render_veins_frame(mut vf, 0.42, 128.0, 1.30, mut canvas)
+    render_app_ui(mut canvas, mut s)
+    draw_demo_cursor(mut canvas, s.mouse_x, s.mouse_y, false)
+    let _s2 = write_bmp_file(path_join(media_dir, "speed-bench.bmp"), canvas)
+
+    s.channel = CH_DRIVE_HEALTH
+    s.mouse_x = 920
+    s.mouse_y = 84
+    render_veins_frame(mut vf, 0.18, 92.0, 1.24, mut canvas)
+    render_app_ui(mut canvas, mut s)
+    let _s3 = write_bmp_file(path_join(media_dir, "drive-health.bmp"), canvas)
+
+    s.channel = CH_LAN_RADAR
+    s.mouse_x = 415
+    s.mouse_y = 165
+    render_veins_frame(mut vf, 0.31, 110.0, 1.28, mut canvas)
+    render_app_ui(mut canvas, mut s)
+    let _s4 = write_bmp_file(path_join(media_dir, "lan-radar.bmp"), canvas)
+
+    s.channel = CH_VEIN_LAB
+    s.target_bpm = 155.0
+    s.bpm = 155.0
+    s.vein_intensity = 1.52
+    render_veins_frame(mut vf, 0.22, 155.0, 1.52, mut canvas)
+    render_app_ui(mut canvas, mut s)
+    let _s5 = write_bmp_file(path_join(media_dir, "vein-lab.bmp"), canvas)
+
+    // --- 72-frame animated pulsing workflow GIF (~4.5s @ 16fps) ---
+    let total_f: i32 = 72
+    let fi: i32 = 0
+    let dt: f32 = 0.0625
+    while fi < total_f {
+        let t = fi.to_f32() * dt
+        s.t_sec = t
+        let click = false
+
+        if fi < 28 {
+            // Scene 1: #quick-move — cursor clicks PULSE MOVE, arterial vessel fills, BPM climbs!
+            s.channel = CH_QUICK_MOVE
+            let p = fi.to_f32() / 27.0
+            s.mouse_x = lerp_f32(620.0, 408.0, clamp_f32(p * 3.0, 0.0, 1.0)).to_i32()
+            s.mouse_y = lerp_f32(340.0, 207.0, clamp_f32(p * 3.0, 0.0, 1.0)).to_i32()
+            click = fi >= 8 && fi <= 11
+            s.mouse_down = click
+            s.live_progress = clamp_f32((fi.to_f32() - 6.0) / 19.0, 0.05, 1.0)
+            s.bpm = lerp_f32(78.0, 162.0, s.live_progress)
+            s.target_bpm = s.bpm
+            s.vein_intensity = lerp_f32(1.05, 1.55, s.live_progress)
+            s.status_line = if fi < 9 {
+                "Ready — click PULSE MOVE to transfer..."
+            } else if fi < 25 {
+                "Pulsing 4MB aligned DMA stream (QD2)..."
+            } else {
+                "OK: Verified transfer complete (${format_speed(b.tuned_mbs)})"
+            }
+            if fi == 12 || fi == 18 || fi == 23 {
+                push_speed_sample(mut s, b.tuned_mbs * (0.72 + p.to_f64() * 0.28))
+            }
+        } else if fi < 48 {
+            // Scene 2: #speed-bench — cursor glides to channel & clicks, showing live pulsing comparison bars
+            let lf = fi - 28
+            s.channel = if lf < 5 { CH_QUICK_MOVE } else { CH_SPEED_BENCH }
+            let mp = clamp_f32(lf.to_f32() / 5.0, 0.0, 1.0)
+            s.mouse_x = lerp_f32(408.0, 145.0, mp).to_i32()
+            s.mouse_y = lerp_f32(207.0, 360.0, mp).to_i32()
+            click = lf == 4 || lf == 5
+            s.mouse_down = click
+            s.bpm = 132.0
+            s.target_bpm = 132.0
+            s.vein_intensity = 1.38
+        } else {
+            // Scene 3: #vein-lab — full living pulsing blood veins at high cardiac surge!
+            let lf = fi - 48
+            s.channel = if lf < 4 { CH_SPEED_BENCH } else { CH_VEIN_LAB }
+            let mp = clamp_f32(lf.to_f32() / 4.0, 0.0, 1.0)
+            s.mouse_x = lerp_f32(145.0, 680.0, mp).to_i32()
+            s.mouse_y = lerp_f32(360.0, 706.0, mp).to_i32()
+            click = lf == 3 || lf == 4 || lf == 14
+            s.mouse_down = click
+            s.bpm = 168.0
+            s.target_bpm = 168.0
+            s.vein_intensity = 1.56
+        }
+
+        render_veins_frame(mut vf, s.t_sec, s.bpm, s.vein_intensity, mut canvas)
+        render_app_ui(mut canvas, mut s)
+        draw_demo_cursor(mut canvas, s.mouse_x, s.mouse_y, click)
+
+        let pad = if fi < 10 { "00" } else if fi < 100 { "0" } else { "" }
+        let fp = path_join(frames_dir, "frame_${pad}${fi}.bmp")
+        let _wf = write_bmp_file(fp, canvas)
+        fi = fi + 1
+    }
+
+    std.sys.Stdio.write_out("Exported 5 screenshots + 72 GIF frames to ${media_dir}\n")?
+}
+
+priv fn run_app() needs { std.sys.Env, std.sys.Stdio, WinPal } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() >= 1 {
+        if args[0] == "--bench" {
+            run_cli_bench()?
+            return
+        }
+        if args[0] == "--shots" {
+            run_headless_shots()?
+            return
+        }
+        if args[0] == "--media" {
+            run_media_export()?
+            return
+        }
+        if args[0] == "--selftest-ui" {
+            run_ui_selftest()?
+            return
+        }
+        if args[0] == "--test-move" {
+            run_move_end_to_end_test()?
+            return
+        }
+    }
+
+    let w: i32 = 1280
+    let h: i32 = 760
+    let title = str_to_bytes_buf("BloodMove — Arterial High-Speed File Engine")
+    if WinPal.bm_win_open(title.view_of(), title.len(), w, h) == 0 {
+        std.sys.Stdio.write_out("Failed to open BloodMove window.\n")?
+        return
+    }
+    defer WinPal.bm_win_close()
+
+    let canvas = canvas_new(w, h)
+    let vf = build_vein_field(640, 380)
+    // Instant startup: probe ONLY system drive on launch (click Rescan Drives in #drive-health to scan all!)
+    // Prevents Windows hanging when locked/sleeping/unmounted secondary drives exist.
+    let s = make_initial_state(w, h, true)
+    // Render first frame IMMEDIATELY so the UI appears alive & clickable right away!
+    render_veins_frame(mut vf, 0.0, s.bpm, s.vein_intensity, mut canvas)
+    render_app_ui(mut canvas, mut s)
+    WinPal.bm_win_present(canvas.px.view_of(), canvas.w, canvas.h)
+
+    s.udp_h = WinPal.bm_net_udp_open(BM_DISC_PORT)
+    defer {
+        if s.listen_h != 0 { WinPal.bm_net_close(s.listen_h) }
+        if s.udp_h != 0 { WinPal.bm_net_close(s.udp_h) }
+    }
+
+    let ev_buf = Vec.filled<BmEvent>(64, BmEvent { kind: 0, x: 0, y: 0, a: 0, b: 0, c: 0 })
+    let t_start = WinPal.bm_now_ns()
+    let t_prev = t_start
+    let drop_buf = Vec.filled<u8>(1024, 0u8)
+
+    while WinPal.bm_win_should_close() == 0 {
+        let now = WinPal.bm_now_ns()
+        let dt = clamp_f32(((now - t_prev).to_f64() / 1000000000.0).to_f32(), 0.001, 0.08)
+        t_prev = now
+        s.t_sec = ((now - t_start).to_f64() / 1000000000.0).to_f32()
+        let now_ms = (now - t_start) / 1000000
+
+        // Smooth heartbeat acceleration/decay
+        if s.lab_bpm_override <= 0.0 && s.target_bpm > 74.0 {
+            s.target_bpm = s.target_bpm - dt * 6.5
+            if s.target_bpm < 74.0 { s.target_bpm = 74.0 }
+        }
+        s.bpm = lerp_f32(s.bpm, s.target_bpm, clamp_f32(dt * 4.5, 0.0, 1.0))
+
+        let win_w = WinPal.bm_win_width()
+        let win_h = WinPal.bm_win_height()
+
+        // Poll events with proper client->canvas coordinate mapping!
+        let ev_n = WinPal.bm_win_poll(mut ev_buf.slice_mut(0, 64), 64)
+        let ei: i32 = 0
+        while ei < ev_n {
+            let ev = ev_buf[ei.to_u64()]
+            if ev.kind == 1 {
+                let (lx, ly) = map_client_to_canvas(ev.x, ev.y, win_w, win_h, w, h)
+                s.mouse_x = lx
+                s.mouse_y = ly
+            } else if ev.kind == 2 && ev.a == 1 {
+                let (lx, ly) = map_client_to_canvas(ev.x, ev.y, win_w, win_h, w, h)
+                s.mouse_x = lx
+                s.mouse_y = ly
+                s.mouse_down = true
+                let act = hit_test(s, lx, ly)
+                if act != ACT_NONE {
+                    handle_action(mut s, act)
+                }
+            } else if ev.kind == 3 && ev.a == 1 {
+                s.mouse_down = false
+            } else if ev.kind == 5 {
+                // Fast Discord-like keyboard shortcuts (1..8 channels, M/C/N mode)
+                if ev.a >= 49 && ev.a <= 56 {
+                    s.channel = ev.a - 49
+                } else if ev.a == 77 {
+                    s.mode = MODE_MOVE
+                } else if ev.a == 67 {
+                    s.mode = MODE_COPY
+                } else if ev.a == 78 {
+                    s.mode = MODE_NET_SEND
+                    s.channel = CH_SEND_PEER
+                } else if ev.a == 13 && s.channel == CH_QUICK_MOVE {
+                    handle_action(mut s, ACT_RUN_TRANSFER)
+                }
+            } else if ev.kind == 9 {
+                // Support dragging single OR multiple files/folders directly onto window!
+                let drop_count = ev.a
+                if drop_count <= 1 {
+                    let dn = WinPal.bm_win_get_drop(0, mut drop_buf.slice_mut(0, 1024), 1024)
+                    let path = bytes_to_str_lossy(drop_buf.view_of(), dn)
+                    if path.len() > 0 {
+                        s.src_path = path
+                        s.channel = CH_QUICK_MOVE
+                        s.status_line = "Dropped: ${path_basename(s.src_path)} — ready!"
+                    }
+                } else {
+                    let di: i32 = 0
+                    while di < drop_count {
+                        let dn = WinPal.bm_win_get_drop(di, mut drop_buf.slice_mut(0, 1024), 1024)
+                        let path = bytes_to_str_lossy(drop_buf.view_of(), dn)
+                        if path.len() > 0 {
+                            s.src_path = path
+                            run_selected_transfer(mut s)
+                        }
+                        di = di + 1
+                    }
+                    s.channel = CH_QUICK_MOVE
+                    s.status_line = "Transferred ${drop_count} dropped items!"
+                }
+            }
+            ei = ei + 1
+        }
+
+        // Update pointer cursor dynamically on hover over any clickable hitbox!
+        let hover_act = hit_test(s, s.mouse_x, s.mouse_y)
+        WinPal.bm_win_set_cursor_hand(if hover_act != ACT_NONE { 1 } else { 0 })
+
+        // Poll LAN peer discovery & auto-beacon every 3 seconds
+        if now_ms - s.last_beacon_ms > 3000 {
+            send_lan_beacon(s)
+            s.last_beacon_ms = now_ms
+        }
+        poll_lan_discovery(mut s, now_ms)
+
+        // Poll incoming TCP file transfers when receiver is active
+        if s.recv_active && s.listen_h != 0 {
+            let rx = net_poll_receive_one(s.listen_h, s.vault_path)
+            if rx.accepted {
+                let out = ExecOutcome {
+                    ok: rx.ok,
+                    instant_rename: false,
+                    bytes: rx.bytes,
+                    elapsed_ms: rx.elapsed_ms,
+                    speed_mbs: rx.speed_mbs,
+                    checksum: rx.checksum,
+                    note: "Received from ${rx.peer_ip}",
+                }
+                record_job(mut s, rx.name, rx.peer_ip, rx.dst_path, out, MODE_NET_SEND, true)
+            }
+        }
+
+        // Render living pulsing blood veins + Discord-like glass UI in pure Blood!
+        render_veins_frame(mut vf, s.t_sec, s.bpm, s.vein_intensity, mut canvas)
+        render_app_ui(mut canvas, mut s)
+        WinPal.bm_win_present(canvas.px.view_of(), canvas.w, canvas.h)
+
+        WinPal.bm_sleep_ms(16)
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { bloodmove.WinPal } {
+        run_app()?
+    }
+}

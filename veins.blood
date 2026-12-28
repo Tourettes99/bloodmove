@@ -1,0 +1,603 @@
+namespace bloodmove
+
+// PURE BLOOD Realistic Blood Texture & Pulsing Vascular Network Engine
+// Pre-bakes a high-detail branching arterial/venous field at half resolution (640x400),
+// plus deep dermal tissue & fractal capillary bed texture.
+// Each frame dynamically animates:
+//   - Dual-peak cardiac heartbeat wave (lub-dub systolic + diastolic pulse)
+//   - Radial vein wall expansion under arterial pressure
+//   - Normal-mapped cylindrical shading with wet clearcoat Blinn-Phong speculars
+//   - Subsurface crimson scattering bleeding into surrounding dark tissue
+//   - Flowing hemoglobin texture & corpuscles accelerated by live transfer MB/s!
+
+@overflow(wrap)
+priv fn v_hash_u32(x: u32) -> u32 {
+    let v = x
+    v = v ^ (v >> 16)
+    v = v * 0x7feb352d
+    v = v ^ (v >> 15)
+    v = v * 0x846ca68b
+    v = v ^ (v >> 16)
+    v
+}
+
+@overflow(wrap)
+priv fn v_hash2(ix: i32, iy: i32, seed: u32) -> f32 {
+    let h = v_hash_u32((ix.to_u32() * 374761393) ^ (iy.to_u32() * 668265263) ^ (seed * 1442695041))
+    (h & 0x00ffffff).to_f32() / 16777215.0
+}
+
+priv fn v_smooth(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn v_noise2(x: f32, y: f32, seed: u32) -> f32 {
+    let ix = x.floor().to_i32()
+    let iy = y.floor().to_i32()
+    let fx = v_smooth(x - ix.to_f32())
+    let fy = v_smooth(y - iy.to_f32())
+    let a = v_hash2(ix, iy, seed)
+    let b = v_hash2(ix + 1, iy, seed)
+    let c = v_hash2(ix, iy + 1, seed)
+    let d = v_hash2(ix + 1, iy + 1, seed)
+    let ab = a + (b - a) * fx
+    let cd = c + (d - c) * fx
+    ab + (cd - ab) * fy
+}
+
+pub fn v_fbm(x: f32, y: f32, seed: u32) -> f32 {
+    let n1 = v_noise2(x, y, seed)
+    let n2 = v_noise2(x * 2.03 + 11.7, y * 2.01 + 5.3, seed + 17)
+    let n3 = v_noise2(x * 4.11 + 23.1, y * 4.07 + 19.9, seed + 41)
+    n1 * 0.56 + n2 * 0.29 + n3 * 0.15
+}
+
+// Fast dual-peak cardiac pulse wave (p in [0, 1))
+// Produces authentic systolic "lub" spike + diastolic "dub" echo
+pub fn cardiac_wave(p_in: f32) -> f32 {
+    let p = p_in - p_in.floor()
+    let d1 = (p - 0.14) / 0.068
+    let d2 = (p - 0.31) / 0.092
+    let lub = (0.0 - d1 * d1).exp()
+    let dub = 0.56 * (0.0 - d2 * d2).exp()
+    let base = 0.08 * (p * 6.2831853).sin()
+    clamp_f32(lub + dub + base, 0.0, 1.15)
+}
+
+@derive(Copy)
+pub struct VeinSeg {
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+    r0: f32
+    r1: f32
+    p0: f32 // phase distance from heart root
+    p1: f32
+    depth: f32 // 0.35 deep vein .. 1.0 surface artery
+    is_artery: u8
+}
+
+priv fn add_branch(
+    mut segs: Vec<VeinSeg>,
+    sx: f32,
+    sy: f32,
+    ang_init: f32,
+    len_total: f32,
+    r_start: f32,
+    phase_start: f32,
+    depth: f32,
+    is_artery: u8,
+    steps: i32,
+    seed: u32,
+    branch_level: i32,
+) {
+    let cx = sx
+    let cy = sy
+    let ang = ang_init
+    let step_len = len_total / steps.to_f32()
+    let phase = phase_start
+    let i: i32 = 0
+    while i < steps {
+        let t0 = i.to_f32() / steps.to_f32()
+        let t1 = (i + 1).to_f32() / steps.to_f32()
+        let r0 = r_start * lerp_f32(1.0, 0.24, t0)
+        let r1 = r_start * lerp_f32(1.0, 0.24, t1)
+        // Organic sinusoidal meander like real blood vessels
+        let wobble = (v_hash2(i, branch_level, seed) - 0.5) * 0.42
+        let wave = ((i.to_f32() * 0.65 + (seed % 11).to_f32()).sin()) * 0.14
+        ang = ang + wobble + wave
+        let nx = cx + ang.cos() * step_len
+        let ny = cy + ang.sin() * step_len
+        let np = phase + step_len * 0.0042
+
+        segs.push(VeinSeg {
+            x0: cx, y0: cy, x1: nx, y1: ny,
+            r0: r0, r1: r1,
+            p0: phase, p1: np,
+            depth: depth,
+            is_artery: is_artery,
+        })
+
+        // Murray's-law organic bifurcation child branches
+        if branch_level > 0 && i >= 2 && i < steps - 1 && (i % 3 == 0) {
+            let side = if ((i + (seed % 3).to_i32()) % 2) == 0 { 1.0 } else { -1.0 }
+            let fork_ang = ang + side * (0.48 + v_hash2(i + 3, 9, seed) * 0.38)
+            let child_r = r1 * 0.72
+            let child_len = len_total * (0.42 + v_hash2(i + 7, 13, seed) * 0.22)
+            let child_steps = if steps > 6 { steps - 3 } else { 5 }
+            add_branch(
+                mut segs,
+                nx, ny, fork_ang,
+                child_len, child_r, np,
+                clamp_f32(depth * 0.88, 0.32, 1.0),
+                is_artery,
+                child_steps,
+                seed + (i * 97 + 31).to_u32(),
+                branch_level - 1,
+            )
+        }
+
+        cx = nx
+        cy = ny
+        phase = np
+        i = i + 1
+    }
+}
+
+pub struct VeinField {
+    fw: i32
+    fh: i32
+    // Pre-baked deep tissue + capillary bed RGB base (packed 0xffRRGGBB)
+    base_px: Vec<u32>
+    // Active vein pixel indices (only ~20-35% of screen gets dynamic shading -> BLAZING FAST!)
+    active_idx: Vec<u32>
+    r_norm: Vec<f32>   // normalized distance to vein centerline (0..1.85)
+    nx: Vec<f32>       // cylindrical outward normal X
+    ny: Vec<f32>       // cylindrical outward normal Y
+    phase: Vec<f32>    // distance from heart root for propagating pulse wave
+    depth: Vec<f32>    // 0.35 deep .. 1.0 surface
+    micro: Vec<f32>    // fibrin & endothelial wall bump texture
+    artery: Vec<u8>    // 1=oxygenated artery, 0=deoxygenated vein
+    // Half-res composed frame buffer
+    frame_px: Vec<u32>
+}
+
+pub fn build_vein_field(fw: i32, fh: i32) -> VeinField {
+    let total = (fw * fh).to_u64()
+    let segs = Vec.new<VeinSeg>()
+    let w = fw.to_f32()
+    let h = fh.to_f32()
+
+    // 1. Primary arterial & venous vascular trunks framing the entire Discord window organically
+    // Top-left sweeping cardiac artery
+    add_branch(mut segs, -16.0, h * 0.16, 0.24, w * 0.48, 15.5, 0.0, 0.96, 1, 14, 101, 2)
+    // Deep venous return trunk flowing smoothly down left side
+    add_branch(mut segs, w * 0.10, -16.0, 1.32, h * 0.86, 13.5, 0.16, 0.62, 0, 14, 211, 1)
+    // Bottom-left lush arterial cluster (under hardware card!)
+    add_branch(mut segs, -14.0, h * 0.92, -0.48, w * 0.44, 16.5, 0.04, 0.98, 1, 14, 307, 2)
+    // Center-top descending artery curving gracefully right
+    add_branch(mut segs, w * 0.56, -18.0, 1.62, h * 0.58, 12.5, 0.20, 0.86, 1, 13, 419, 1)
+    // Right-top sweeping venous trunk (behind Drives rail)
+    add_branch(mut segs, w + 16.0, h * 0.18, 2.78, w * 0.46, 16.0, 0.12, 0.72, 0, 14, 523, 2)
+    // Bottom-right surface artery rising smoothly
+    add_branch(mut segs, w + 16.0, h * 0.90, -2.52, w * 0.48, 17.5, 0.0, 0.98, 1, 15, 631, 2)
+    // Deep lower cross-vein
+    add_branch(mut segs, w * 0.32, h + 16.0, -1.36, h * 0.52, 12.0, 0.28, 0.56, 0, 12, 743, 1)
+    // Right lower deep vein
+    add_branch(mut segs, w * 0.80, h + 14.0, -1.86, h * 0.56, 11.5, 0.18, 0.58, 0, 12, 857, 1)
+    // Delicate secondary capillaries framing the viewport
+    add_branch(mut segs, w * 0.24, h * 0.48, 0.14, w * 0.30, 6.8, 0.38, 0.76, 1, 10, 911, 1)
+    add_branch(mut segs, w * 0.72, h * 0.54, 2.86, w * 0.28, 6.8, 0.32, 0.74, 1, 10, 977, 1)
+
+    let base_px = Vec.filled<u32>(total, 0xff0a0305u32)
+    let r_buf = Vec.filled<f32>(total, 9.0f32)
+    let nx_buf = Vec.filled<f32>(total, 0.0f32)
+    let ny_buf = Vec.filled<f32>(total, 0.0f32)
+    let ph_buf = Vec.filled<f32>(total, 0.0f32)
+    let dp_buf = Vec.filled<f32>(total, 0.0f32)
+    let ar_buf = Vec.filled<u8>(total, 0u8)
+
+    // 2. Bake rich deep dermal clot + capillary ridge noise background
+    let inv_w = 1.0 / w
+    let inv_h = 1.0 / h
+    let py: i32 = 0
+    while py < fh {
+        let fy = py.to_f32()
+        let v = fy * inv_h
+        let row = (py * fw).to_u64()
+        let px: i32 = 0
+        while px < fw {
+            let fx = px.to_f32()
+            let u = fx * inv_w
+            let dx = u - 0.52
+            let dy = (v - 0.46) * 0.82
+            let rad2 = dx * dx + dy * dy
+            let vignette = clamp_f32(1.0 - rad2 * 1.45, 0.0, 1.0)
+
+            // Domain-warped organic tissue noise
+            let warp = v_fbm(fx * 0.011, fy * 0.011, 13)
+            let tissue = v_fbm(fx * 0.019 + warp * 2.2, fy * 0.019 + warp * 1.8, 37)
+            // Fine capillary ridge web
+            let cap_n = v_noise2(fx * 0.055 + tissue * 2.5, fy * 0.055 + warp * 2.5, 79)
+            let ridge = 1.0 - (cap_n * 2.0 - 1.0).abs()
+            let cap = ridge * ridge * ridge * ridge * ridge
+            // Macro hemoglobin mottle
+            let mottle = v_noise2(fx * 0.008, fy * 0.008, 131)
+
+            let br = 11.0 + tissue * 16.0 + mottle * 14.0 + cap * 32.0 + vignette * 18.0
+            let bg = 3.0 + tissue * 3.5 + cap * 4.5 + vignette * 3.0
+            let bb = 5.0 + tissue * 6.0 + mottle * 4.5 + cap * 6.0 + vignette * 5.0
+
+            base_px[row + px.to_u64()] = rgb(
+                clamp_f32(br, 0.0, 255.0).to_u32(),
+                clamp_f32(bg, 0.0, 255.0).to_u32(),
+                clamp_f32(bb, 0.0, 255.0).to_u32(),
+            )
+            px = px + 1
+        }
+        py = py + 1
+    }
+
+    // 3. Rasterize bounding boxes of every vein segment into the normal/phase/depth field
+    let s_count = segs.len()
+    let si: u64 = 0
+    while si < s_count {
+        let s = segs[si]
+        let max_r = (if s.r0 > s.r1 { s.r0 } else { s.r1 }) * 2.05 + 2.0
+        let x0 = clamp_i32((if s.x0 < s.x1 { s.x0 } else { s.x1 } - max_r).floor().to_i32(), 0, fw - 1)
+        let y0 = clamp_i32((if s.y0 < s.y1 { s.y0 } else { s.y1 } - max_r).floor().to_i32(), 0, fh - 1)
+        let x1 = clamp_i32((if s.x0 > s.x1 { s.x0 } else { s.x1 } + max_r).ceil().to_i32(), 0, fw - 1)
+        let y1 = clamp_i32((if s.y0 > s.y1 { s.y0 } else { s.y1 } + max_r).ceil().to_i32(), 0, fh - 1)
+
+        let vx = s.x1 - s.x0
+        let vy = s.y1 - s.y0
+        let vlen2 = vx * vx + vy * vy
+        let inv_l2 = if vlen2 > 0.0001 { 1.0 / vlen2 } else { 0.0 }
+
+        let y = y0
+        while y <= y1 {
+            let fy = y.to_f32() + 0.5
+            let row = (y * fw).to_u64()
+            let x = x0
+            while x <= x1 {
+                let fx = x.to_f32() + 0.5
+                let t = clamp_f32(((fx - s.x0) * vx + (fy - s.y0) * vy) * inv_l2, 0.0, 1.0)
+                let cx = s.x0 + vx * t
+                let cy = s.y0 + vy * t
+                let dx = fx - cx
+                let dy = fy - cy
+                let dist = (dx * dx + dy * dy).sqrt()
+                let rad = lerp_f32(s.r0, s.r1, t)
+                let rn = dist / (if rad > 0.5 { rad } else { 0.5 })
+                if rn < 2.05 {
+                    let idx = row + x.to_u64()
+                    let old_r = r_buf[idx]
+                    // Organically fuse nearby vessels with smooth minimum radius weighting!
+                    let fused_new = rn - s.depth * 0.18
+                    let fused_old = old_r - dp_buf[idx] * 0.18
+                    if old_r > 4.0 {
+                        r_buf[idx] = rn
+                        let inv_d = if dist > 0.001 { 1.0 / dist } else { 0.0 }
+                        nx_buf[idx] = dx * inv_d
+                        ny_buf[idx] = dy * inv_d
+                        ph_buf[idx] = lerp_f32(s.p0, s.p1, t)
+                        dp_buf[idx] = s.depth
+                        ar_buf[idx] = s.is_artery
+                    } else if fused_new < fused_old {
+                        let inv_d = if dist > 0.001 { 1.0 / dist } else { 0.0 }
+                        // Blend normals smoothly near junctions so branches fuse seamlessly!
+                        let diff = clamp_f32((fused_old - fused_new) / 0.38, 0.0, 1.0)
+                        let sm_t = diff * diff * (3.0 - 2.0 * diff)
+                        nx_buf[idx] = lerp_f32(nx_buf[idx], dx * inv_d, sm_t)
+                        ny_buf[idx] = lerp_f32(ny_buf[idx], dy * inv_d, sm_t)
+                        let smin = rn * sm_t + old_r * (1.0 - sm_t)
+                        r_buf[idx] = if rn < smin { rn } else { smin }
+                        ph_buf[idx] = lerp_f32(ph_buf[idx], lerp_f32(s.p0, s.p1, t), sm_t)
+                        dp_buf[idx] = if s.depth > dp_buf[idx] { s.depth } else { dp_buf[idx] }
+                        if sm_t > 0.45 { ar_buf[idx] = s.is_artery }
+                    }
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        si = si + 1
+    }
+
+    // 4. Compact ONLY active vein/SSS pixels into flat SoA arrays for blazing per-frame shading!
+    let active_idx = Vec.new<u32>()
+    let r_norm = Vec.new<f32>()
+    let nx = Vec.new<f32>()
+    let ny = Vec.new<f32>()
+    let phase = Vec.new<f32>()
+    let depth = Vec.new<f32>()
+    let micro = Vec.new<f32>()
+    let artery = Vec.new<u8>()
+
+    let i: u64 = 0
+    while i < total {
+        let rn = r_buf[i]
+        if rn < 1.90 {
+            let py_i = (i / fw.to_u64()).to_f32()
+            let px_i = (i % fw.to_u64()).to_f32()
+            let m = v_fbm(px_i * 0.14, py_i * 0.14, 193)
+            active_idx.push(i.to_u32())
+            r_norm.push(rn)
+            nx.push(nx_buf[i])
+            ny.push(ny_buf[i])
+            phase.push(ph_buf[i])
+            depth.push(dp_buf[i])
+            micro.push(m)
+            artery.push(ar_buf[i])
+        }
+        i = i + 1
+    }
+
+    let frame_px = Vec.filled<u32>(total, 0xff0a0305u32)
+    let k: u64 = 0
+    while k < total {
+        frame_px[k] = base_px[k]
+        k = k + 1
+    }
+
+    VeinField {
+        fw: fw,
+        fh: fh,
+        base_px: base_px,
+        active_idx: active_idx,
+        r_norm: r_norm,
+        nx: nx,
+        ny: ny,
+        phase: phase,
+        depth: depth,
+        micro: micro,
+        artery: artery,
+        frame_px: frame_px,
+    }
+}
+
+// Updates the pulsing blood vein shading for time `t_sec` and heartbeat `bpm` (60..190).
+// `intensity` scales oxygenated glow & specular wetness (0.6 idle .. 1.6 active transfer!).
+pub fn render_veins_frame(mut vf: VeinField, t_sec: f32, bpm: f32, intensity: f32, mut dst: Canvas) {
+    let beat_hz = clamp_f32(bpm / 60.0, 0.7, 3.5)
+    let beat_t = t_sec * beat_hz
+    let flow_t = t_sec * (0.65 + intensity * 1.4)
+
+    // Fixed studio key + cool fill lights for glossy wet organic clearcoat look
+    let lx1: f32 = -0.45
+    let ly1: f32 = -0.58
+    let lz1: f32 = 0.68
+    let hx1: f32 = -0.26
+    let hy1: f32 = -0.35
+    let hz1: f32 = 0.90
+
+    let lx2: f32 = 0.58
+    let ly2: f32 = 0.30
+    let lz2: f32 = 0.75
+
+    let count = vf.active_idx.len()
+    let k: u64 = 0
+    while k < count {
+        let pidx = vf.active_idx[k].to_u64()
+        let base_c = vf.base_px[pidx]
+        let br = ((base_c >> 16) & 0xff).to_f32()
+        let bg = ((base_c >> 8) & 0xff).to_f32()
+        let bb = (base_c & 0xff).to_f32()
+
+        let rn = vf.r_norm[k]
+        let ph = vf.phase[k]
+        let dp = vf.depth[k]
+        let mic = vf.micro[k]
+        let is_art = vf.artery[k]
+
+        // Cardiac dual-peak pulse propagates away from heart root along vein phase!
+        let pulse = cardiac_wave(beat_t - ph * 0.42)
+        // Physical arterial wall expansion during systole!
+        let swell = 1.0 + pulse * (if is_art != 0 { 0.16 } else { 0.08 }) * clamp_f32(intensity, 0.6, 1.5)
+        let r_s = rn / swell
+
+        // Subsurface scattering crimson halo base (computed for smooth anti-aliased edge blending!)
+        let sss_d = clamp_f32(1.0 - clamp_f32(r_s - 0.85, 0.0, 1.0) / 1.05, 0.0, 1.0)
+        let sss = sss_d * sss_d * dp * (0.34 + pulse * 0.58 * intensity)
+        let glow_r = if is_art != 0 { 165.0 } else { 88.0 }
+        let glow_g = if is_art != 0 { 14.0 } else { 8.0 }
+        let glow_b = if is_art != 0 { 22.0 } else { 20.0 }
+        let sss_r = br + glow_r * sss * 0.52
+        let sss_g = bg + glow_g * sss * 0.36
+        let sss_b = bb + glow_b * sss * 0.42
+
+        if r_s >= 1.06 {
+            let out_r = clamp_f32(sss_r, 0.0, 255.0).to_u32()
+            let out_g = clamp_f32(sss_g, 0.0, 255.0).to_u32()
+            let out_b = clamp_f32(sss_b, 0.0, 255.0).to_u32()
+            vf.frame_px[pidx] = 0xff000000 | (out_r << 16) | (out_g << 8) | out_b
+        } else {
+            // Inside the blood vessel: full cylindrical normal + flowing hemoglobin texture!
+            let rc = clamp_f32(r_s, 0.0, 1.0)
+            let nz2 = clamp_f32(1.0 - rc * rc, 0.0, 1.0)
+            let nz = nz2.sqrt()
+            let vnx = vf.nx[k] * rc
+            let vny = vf.ny[k] * rc
+
+            // Micro-fibrin + scrolling oxygenated blood cell shimmer inside vessel
+            let flow_wave = ((ph * 18.0 - flow_t * 3.8 + mic * 4.5).sin()) * 0.5 + 0.5
+            let flow_streak = flow_wave * flow_wave
+            let bump = (mic - 0.5) * 0.22
+            let nnx = vnx + bump
+            let nny = vny - bump * 0.7
+            let nnz = clamp_f32(nz + (flow_streak - 0.5) * 0.08, 0.05, 1.0)
+            let inv_n = 1.0 / (nnx * nnx + nny * nny + nnz * nnz).sqrt()
+            let fnx = nnx * inv_n
+            let fny = nny * inv_n
+            let fnz = nnz * inv_n
+
+            let diff1 = clamp_f32(fnx * lx1 + fny * ly1 + fnz * lz1, 0.0, 1.0)
+            let diff2 = clamp_f32(fnx * lx2 + fny * ly2 + fnz * lz2, 0.0, 1.0)
+            let ndh = clamp_f32(fnx * hx1 + fny * hy1 + fnz * hz1, 0.0, 1.0)
+            // Wet clearcoat specular glint (sharp p^28 using squarings)
+            let s2 = ndh * ndh
+            let s4 = s2 * s2
+            let s8 = s4 * s4
+            let s16 = s8 * s8
+            let spec = s16 * s8 * s4
+            let fres = (1.0 - fnz) * (1.0 - fnz)
+
+            // Base tissue color of vein vs artery
+            let base_r = if is_art != 0 { 118.0 } else { 56.0 }
+            let base_g = if is_art != 0 { 9.0 } else { 5.0 }
+            let base_b = if is_art != 0 { 18.0 } else { 15.0 }
+
+            // Arterial oxygenated systolic surge glow + moving corpuscle sheen
+            let surge = pulse * (0.42 + 0.58 * flow_streak) * intensity * (if is_art != 0 { 1.12 } else { 0.52 })
+            let core_glow = (1.0 - rc * 0.72) * surge
+
+            let vr = (base_r * (0.36 + 0.86 * diff1 + 0.24 * diff2) + core_glow * 140.0 + fres * 60.0 + spec * 240.0) * dp + sss_r * (1.0 - dp * 0.92)
+            let vg = (base_g * (0.32 + 0.70 * diff1) + core_glow * 18.0 + fres * 10.0 + spec * 172.0) * dp + sss_g * (1.0 - dp * 0.92)
+            let vb = (base_b * (0.36 + 0.75 * diff1 + 0.34 * diff2) + core_glow * 24.0 + fres * 18.0 + spec * 182.0) * dp + sss_b * (1.0 - dp * 0.92)
+
+            // Smooth anti-aliased edge feather into subsurface crimson glow (NO hard black outlines!)
+            let edge_t = clamp_f32((1.06 - r_s) / 0.22, 0.0, 1.0)
+            let edge_a = edge_t * edge_t * (3.0 - 2.0 * edge_t)
+            let out_r = clamp_f32(lerp_f32(sss_r, vr, edge_a), 0.0, 255.0).to_u32()
+            let out_g = clamp_f32(lerp_f32(sss_g, vg, edge_a), 0.0, 255.0).to_u32()
+            let out_b = clamp_f32(lerp_f32(sss_b, vb, edge_a), 0.0, 255.0).to_u32()
+            vf.frame_px[pidx] = 0xff000000 | (out_r << 16) | (out_g << 8) | out_b
+        }
+        k = k + 1
+    }
+
+    // Silky-smooth 2x bilinear upscale into main Canvas (zero pixel stair-stepping!)
+    let fw = vf.fw
+    let fh = vf.fh
+    let dw = dst.w
+    let dh = dst.h
+    let dy: i32 = 0
+    while dy < dh {
+        let sy0 = clamp_i32(dy / 2, 0, fh - 1)
+        let sy1 = clamp_i32(sy0 + 1, 0, fh - 1)
+        let fy_odd = (dy & 1) != 0
+        let srow0 = (sy0 * fw).to_u64()
+        let srow1 = (sy1 * fw).to_u64()
+        let drow = (dy * dw).to_u64()
+        let dx: i32 = 0
+        while dx < dw {
+            let sx0 = clamp_i32(dx / 2, 0, fw - 1)
+            let sx1 = clamp_i32(sx0 + 1, 0, fw - 1)
+            let c00 = vf.frame_px[srow0 + sx0.to_u64()]
+            if (dx & 1) == 0 && !fy_odd {
+                dst.px[drow + dx.to_u64()] = c00
+            } else if (dx & 1) != 0 && !fy_odd {
+                let c10 = vf.frame_px[srow0 + sx1.to_u64()]
+                let r = (((c00 >> 16) & 0xff) + ((c10 >> 16) & 0xff)) >> 1
+                let g = (((c00 >> 8) & 0xff) + ((c10 >> 8) & 0xff)) >> 1
+                let b = ((c00 & 0xff) + (c10 & 0xff)) >> 1
+                dst.px[drow + dx.to_u64()] = 0xff000000 | (r << 16) | (g << 8) | b
+            } else if (dx & 1) == 0 && fy_odd {
+                let c01 = vf.frame_px[srow1 + sx0.to_u64()]
+                let r = (((c00 >> 16) & 0xff) + ((c01 >> 16) & 0xff)) >> 1
+                let g = (((c00 >> 8) & 0xff) + ((c01 >> 8) & 0xff)) >> 1
+                let b = ((c00 & 0xff) + (c01 & 0xff)) >> 1
+                dst.px[drow + dx.to_u64()] = 0xff000000 | (r << 16) | (g << 8) | b
+            } else {
+                let c10 = vf.frame_px[srow0 + sx1.to_u64()]
+                let c01 = vf.frame_px[srow1 + sx0.to_u64()]
+                let c11 = vf.frame_px[srow1 + sx1.to_u64()]
+                let r = (((c00 >> 16) & 0xff) + ((c10 >> 16) & 0xff) + ((c01 >> 16) & 0xff) + ((c11 >> 16) & 0xff)) >> 2
+                let g = (((c00 >> 8) & 0xff) + ((c10 >> 8) & 0xff) + ((c01 >> 8) & 0xff) + ((c11 >> 8) & 0xff)) >> 2
+                let b = ((c00 & 0xff) + (c10 & 0xff) + (c01 & 0xff) + (c11 & 0xff)) >> 2
+                dst.px[drow + dx.to_u64()] = 0xff000000 | (r << 16) | (g << 8) | b
+            }
+            dx = dx + 1
+        }
+        dy = dy + 1
+    }
+}
+
+// Interactive translucent arterial transfer pipe filled with pulsing oxygenated blood
+// and flowing red blood corpuscles proportional to transfer speed & progress!
+pub fn draw_arterial_vessel_bar(
+    mut c: Canvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    progress: f32,
+    t_sec: f32,
+    bpm: f32,
+    active_speed_mbs: f64,
+) {
+    let rad = h / 2
+    // Outer vein membrane socket
+    canvas_fill_round_rect(mut c, x - 2, y - 2, w + 4, h + 4, rad + 2, rgba(22, 4, 8, 225))
+    canvas_stroke_round_rect(mut c, x - 2, y - 2, w + 4, h + 4, rad + 2, 1.5, rgba(165, 28, 44, 150))
+
+    let fill_w = (clamp_f32(progress, 0.0, 1.0) * w.to_f32()).to_i32()
+    if fill_w <= 4 {
+        // Subtle idle heartbeat capillary shimmer even at 0%
+        let p = cardiac_wave(t_sec * (bpm / 60.0))
+        let idle_a = (30.0 + p * 45.0).to_u32()
+        canvas_fill_round_rect(mut c, x, y, w, h, rad, rgba(95, 10, 22, idle_a))
+        return
+    }
+
+    let beat_hz = bpm / 60.0
+    let flow_speed = 1.6 + clamp_f32((active_speed_mbs / 500.0).to_f32(), 0.0, 5.0)
+
+    let x0 = clamp_i32(x, 0, c.w)
+    let x1 = clamp_i32(x + fill_w, 0, c.w)
+    let y0 = clamp_i32(y, 0, c.h)
+    let y1 = clamp_i32(y + h, 0, c.h)
+    let hh = h.to_f32() * 0.5
+    let cy = y.to_f32() + hh
+    let cw = c.w
+
+    let py = y0
+    while py < y1 {
+        let dy = (py.to_f32() + 0.5 - cy) / (if hh > 1.0 { hh } else { 1.0 })
+        let nz2 = clamp_f32(1.0 - dy * dy, 0.0, 1.0)
+        let nz = nz2.sqrt()
+        // Glossy top specular tube strip
+        let spec_band = clamp_f32(1.0 - ((dy + 0.42) / 0.28).abs(), 0.0, 1.0)
+        let spec = spec_band * spec_band * spec_band
+        let row = (py * cw).to_u64()
+        let px = x0
+        while px < x1 {
+            // Pill end-cap mask
+            let dist_l = (px - x).to_f32()
+            let dist_r = (x + fill_w - 1 - px).to_f32()
+            let cap_d = if dist_l < hh {
+                let cx_l = x.to_f32() + hh
+                let ddx = (px.to_f32() + 0.5 - cx_l) / hh
+                let ddy = dy
+                (ddx * ddx + ddy * ddy).sqrt()
+            } else if dist_r < hh && fill_w < w {
+                0.0
+            } else {
+                0.0
+            }
+            if cap_d > 1.02 {
+                px = px + 1
+                continue
+            }
+
+            let u = (px - x).to_f32() / (if w > 1 { w.to_f32() } else { 1.0 })
+            let wave = cardiac_wave(t_sec * beat_hz - u * 1.8)
+            let flow = ((u * 26.0 - t_sec * flow_speed * 2.5 + dy * 1.6).sin()) * 0.5 + 0.5
+            let corp = flow * flow * flow
+
+            let rr = clamp_f32((118.0 + nz * 86.0 + wave * 58.0 + corp * 52.0 + spec * 180.0), 0.0, 255.0).to_u32()
+            let gg = clamp_f32((10.0 + nz * 14.0 + wave * 18.0 + corp * 22.0 + spec * 120.0), 0.0, 255.0).to_u32()
+            let bb = clamp_f32((18.0 + nz * 18.0 + wave * 14.0 + spec * 130.0), 0.0, 255.0).to_u32()
+            let idx = row + px.to_u64()
+            c.px[idx] = 0xff000000 | (rr << 16) | (gg << 8) | bb
+            px = px + 1
+        }
+        py = py + 1
+    }
+
+    // Glowing oxygenated pulse tip at progress head
+    if fill_w < w - 2 {
+        canvas_glow_circle(mut c, (x + fill_w).to_f32(), cy, hh * 2.2, 255, 58, 76, 130)
+    }
+}

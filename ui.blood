@@ -1,0 +1,780 @@
+namespace bloodmove
+
+// Hitbox action IDs for click handling
+pub const ACT_NONE: i32 = 0
+pub const ACT_PICK_SRC_FILE: i32 = 10
+pub const ACT_PICK_SRC_FOLDER: i32 = 11
+pub const ACT_PICK_DST_FOLDER: i32 = 12
+pub const ACT_RUN_TRANSFER: i32 = 13
+pub const ACT_MODE_MOVE: i32 = 14
+pub const ACT_MODE_COPY: i32 = 15
+pub const ACT_MODE_NET: i32 = 16
+pub const ACT_TUNE_CYCLE: i32 = 17
+pub const ACT_RUN_BENCH: i32 = 18
+pub const ACT_RUN_NET_BENCH: i32 = 19
+pub const ACT_TOGGLE_RECV: i32 = 20
+pub const ACT_SEND_BEACON: i32 = 21
+pub const ACT_NET_SEND_NOW: i32 = 22
+pub const ACT_PICK_VAULT: i32 = 23
+pub const ACT_CLEAR_FEED: i32 = 24
+pub const ACT_TOGGLE_ZC: i32 = 25
+pub const ACT_TOGGLE_HASH: i32 = 26
+pub const ACT_BPM_65: i32 = 30
+pub const ACT_BPM_110: i32 = 31
+pub const ACT_BPM_155: i32 = 32
+pub const ACT_BPM_195: i32 = 33
+pub const ACT_INTENSITY_CYCLE: i32 = 34
+pub const ACT_SWAP_PATHS: i32 = 35
+pub const ACT_TEST_DEMO_MOVE: i32 = 36
+pub const ACT_IP_LOCAL: i32 = 37
+pub const ACT_IP_PASTE: i32 = 38
+pub const ACT_REFRESH_DRIVES: i32 = 39
+pub const ACT_CH_BASE: i32 = 100 // 100 + channel_id
+
+@derive(Copy)
+pub struct HitRect {
+    x: i32
+    y: i32
+    w: i32
+    h: i32
+    action: i32
+}
+
+pub struct AppState {
+    w: i32
+    h: i32
+    channel: i32
+    mode: u32
+    tune_preset: u32
+    verify_hash: bool
+    use_transmit_file: bool
+    recv_active: bool
+    listen_h: u64
+    udp_h: u64
+    hostname: str
+    target_ip: str
+    target_port: u16
+    src_path: str
+    dst_path: str
+    vault_path: str
+    arena_path: str
+    status_line: str
+    drives: Vec<DriveInfo>
+    peers: Vec<NetPeer>
+    jobs: Vec<TransferJob>
+    next_job_id: u64
+    bench: BenchResult
+    // Telemetry & heartbeat physics
+    t_sec: f32
+    bpm: f32
+    target_bpm: f32
+    lab_bpm_override: f32
+    vein_intensity: f32
+    live_progress: f32
+    last_speed_mbs: f64
+    peak_speed_mbs: f64
+    total_moved_bytes: u64
+    total_files_done: u64
+    last_hash: u64
+    speed_hist: Vec<f32>
+    hist_count: u64
+    mouse_x: i32
+    mouse_y: i32
+    mouse_down: bool
+    last_beacon_ms: u64
+    pulse_flash: f32
+    hits: Vec<HitRect>
+    // Fonts
+    font_sm: FontAtlas
+    font_md: FontAtlas
+    font_bold: FontAtlas
+    font_lg: FontAtlas
+    font_mono: FontAtlas
+}
+
+priv fn add_hit(mut hits: Vec<HitRect>, x: i32, y: i32, w: i32, h: i32, action: i32) {
+    hits.push(HitRect { x: x, y: y, w: w, h: h, action: action })
+}
+
+priv fn is_hovered(s: AppState, x: i32, y: i32, w: i32, h: i32) -> bool {
+    s.mouse_x >= x && s.mouse_x < x + w && s.mouse_y >= y && s.mouse_y < y + h
+}
+
+priv fn draw_button(
+    mut c: Canvas,
+    mut s: AppState,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    label: str,
+    accent: bool,
+    active: bool,
+    action: i32,
+) {
+    let hov = is_hovered(s, x, y, w, h)
+    let down = hov && s.mouse_down
+    let oy = if down { 1 } else { 0 }
+    let bg = if accent {
+        if down { rgba(255, 58, 82, 250) } else if hov { rgba(228, 34, 56, 245) } else { rgba(188, 22, 42, 232) }
+    } else if active {
+        if down { rgba(196, 36, 56, 235) } else { rgba(155, 22, 40, 200) }
+    } else if down {
+        rgba(96, 24, 36, 240)
+    } else if hov {
+        rgba(64, 20, 28, 220)
+    } else {
+        rgba(38, 13, 19, 205)
+    }
+    let border = if accent {
+        rgba(255, 118, 134, if hov { 245 } else { 180 })
+    } else if active || hov {
+        rgba(235, 72, 92, 220)
+    } else {
+        rgba(120, 32, 46, 135)
+    }
+    if accent && hov {
+        canvas_glow_circle(mut c, (x + w / 2).to_f32(), (y + h / 2).to_f32(), (w / 2).to_f32(), 230, 30, 52, 65)
+    }
+    canvas_fill_round_rect(mut c, x, y + oy, w, h, 8, bg)
+    // Glossy top highlight lip
+    canvas_fill_round_rect(mut c, x + 2, y + oy + 1, w - 4, 2, 1, rgba(255, 195, 205, if accent { 85 } else { 36 }))
+    canvas_stroke_round_rect(mut c, x, y + oy, w, h, 8, 1.2, border)
+    let tx_col = if accent || active { rgb(255, 240, 242) } else { rgb(232, 204, 208) }
+    let ty = y + oy + (h - s.font_md.line_h) / 2
+    draw_text_center(mut c, s.font_md, label, x + w / 2, ty, tx_col)
+    add_hit(mut s.hits, x, y, w, h, action)
+}
+
+priv fn draw_pill(mut c: Canvas, font: FontAtlas, x: i32, y: i32, text: str, bg: u32, fg: u32, border: u32) -> i32 {
+    let tw = measure_text(font, text)
+    let pw = tw + 16
+    let ph = 20
+    canvas_fill_round_rect(mut c, x, y, pw, ph, 10, bg)
+    canvas_stroke_round_rect(mut c, x, y, pw, ph, 10, 1.0, border)
+    let _e = draw_text(mut c, font, text, x + 8, y + (ph - font.line_h) / 2, fg)
+    pw
+}
+
+priv fn channel_title(ch: i32) -> str {
+    if ch == CH_QUICK_MOVE { "quick-move" }
+    else if ch == CH_BATCH_QUEUE { "batch-queue" }
+    else if ch == CH_DRIVE_HEALTH { "drive-health" }
+    else if ch == CH_LAN_RADAR { "lan-radar" }
+    else if ch == CH_SEND_PEER { "send-to-peer" }
+    else if ch == CH_RECV_VAULT { "receive-vault" }
+    else if ch == CH_SPEED_BENCH { "speed-bench" }
+    else { "vein-lab" }
+}
+
+priv fn channel_desc(ch: i32) -> str {
+    if ch == CH_QUICK_MOVE { "Hardware-tuned local & atomic O(1) file mover" }
+    else if ch == CH_BATCH_QUEUE { "Transfer history, checksums & queue telemetry" }
+    else if ch == CH_DRIVE_HEALTH { "Physical drive probe via DeviceIoControl (no admin needed)" }
+    else if ch == CH_LAN_RADAR { "Auto-discover BloodMove peers on your LAN via UDP" }
+    else if ch == CH_SEND_PEER { "High-throughput TCP streaming with TransmitFile zero-copy" }
+    else if ch == CH_RECV_VAULT { "Incoming LAN file receiver with FNV-1a verification" }
+    else if ch == CH_SPEED_BENCH { "Real apples-to-apples speed benchmark on your drive" }
+    else { "Full procedural pulsing blood vein & texture engine" }
+}
+
+priv fn draw_channel_row(mut c: Canvas, mut s: AppState, x: i32, y: i32, w: i32, ch: i32, badge: str) {
+    let active = s.channel == ch
+    let hov = is_hovered(s, x, y, w, 30)
+    if active {
+        canvas_fill_round_rect(mut c, x, y, w, 30, 6, rgba(168, 22, 42, 118))
+        canvas_stroke_round_rect(mut c, x, y, w, 30, 6, 1.0, rgba(235, 58, 78, 120))
+    } else if hov {
+        canvas_fill_round_rect(mut c, x, y, w, 30, 6, rgba(84, 20, 30, 115))
+    }
+    let hc = if active { rgb(255, 86, 102) } else { rgb(148, 92, 102) }
+    let tc = if active { rgb(255, 240, 242) } else if hov { rgb(235, 206, 212) } else { rgb(188, 152, 160) }
+    let _h = draw_text(mut c, s.font_bold, "#", x + 10, y + 6, hc)
+    let _t = draw_text_clip(mut c, s.font_md, channel_title(ch), x + 26, y + 7, w - 76, tc)
+    if badge.len() > 0 {
+        let bw = measure_text(s.font_sm, badge) + 10
+        canvas_fill_round_rect(mut c, x + w - bw - 8, y + 6, bw, 18, 9, rgba(215, 26, 48, 210))
+        draw_text_center(mut c, s.font_sm, badge, x + w - bw / 2 - 8, y + 8, rgb(255, 242, 244))
+    }
+    add_hit(mut s.hits, x, y, w, 30, ACT_CH_BASE + ch)
+}
+
+priv fn draw_server_rail(mut c: Canvas, mut s: AppState, pulse: f32) {
+    let rw = 68
+    canvas_fill_rect(mut c, 0, 0, rw, s.h, rgba(13, 4, 7, 218))
+    canvas_fill_rect(mut c, rw - 1, 0, 1, s.h, rgba(145, 26, 42, 110))
+
+    // Brand pulsing arterial emblem
+    let hov0 = is_hovered(s, 10, 12, 48, 48)
+    let local_act = s.channel <= CH_DRIVE_HEALTH
+    let bg0 = if local_act { rgba(190, 20, 42, 238) } else if hov0 { rgba(96, 18, 30, 220) } else { rgba(42, 12, 18, 220) }
+    let rad0 = if local_act { 15 } else { 24 }
+    if local_act {
+        canvas_fill_round_rect(mut c, 0, 20, 4, 32, 2, rgb(255, 72, 92))
+    }
+    canvas_glow_circle(mut c, 34.0, 36.0, 28.0 + pulse * 10.0, 235, 22, 46, (50.0 + pulse * 55.0).to_u32())
+    canvas_fill_round_rect(mut c, 10, 12, 48, 48, rad0, bg0)
+    canvas_stroke_round_rect(mut c, 10, 12, 48, 48, rad0, 1.3, rgba(255, 92, 110, if local_act { 200 } else { 90 }))
+    draw_blood_drop_icon(mut c, 34.0, 36.0, 13.0 + pulse * 1.4, rgb(255, 238, 240), false)
+    add_hit(mut s.hits, 10, 12, 48, 48, ACT_CH_BASE + CH_QUICK_MOVE)
+
+    // Divider vein
+    canvas_fill_round_rect(mut c, 18, 72, 32, 2, 1, rgba(165, 30, 46, 130))
+
+    // Network server icon
+    let net_act = s.channel >= CH_LAN_RADAR && s.channel <= CH_RECV_VAULT
+    let ny = 86
+    if net_act {
+        canvas_fill_round_rect(mut c, 0, ny + 8, 4, 32, 2, rgb(255, 72, 92))
+    }
+    let hov_n = is_hovered(s, 10, ny, 48, 48)
+    canvas_fill_round_rect(mut c, 10, ny, 48, 48, if net_act { 15 } else { 24 }, if net_act { rgba(175, 22, 44, 230) } else if hov_n { rgba(84, 20, 32, 220) } else { rgba(34, 10, 16, 210) })
+    canvas_stroke_round_rect(mut c, 10, ny, 48, 48, if net_act { 15 } else { 24 }, 1.2, rgba(210, 62, 82, if net_act { 190 } else { 85 }))
+    draw_net_icon(mut c, 34.0, (ny + 24).to_f32(), 12.0, if net_act { rgb(255, 238, 240) } else { rgb(225, 164, 174) })
+    if s.recv_active {
+        canvas_fill_circle(mut c, 51.0, (ny + 41).to_f32(), 5.5, rgb(13, 4, 7))
+        canvas_fill_circle(mut c, 51.0, (ny + 41).to_f32(), 4.0, rgb(64, 214, 118))
+    }
+    add_hit(mut s.hits, 10, ny, 48, 48, ACT_CH_BASE + CH_LAN_RADAR)
+
+    // Speed Benchmark icon
+    let by = 148
+    let b_act = s.channel == CH_SPEED_BENCH
+    if b_act {
+        canvas_fill_round_rect(mut c, 0, by + 8, 4, 32, 2, rgb(255, 72, 92))
+    }
+    let hov_b = is_hovered(s, 10, by, 48, 48)
+    canvas_fill_round_rect(mut c, 10, by, 48, 48, if b_act { 15 } else { 24 }, if b_act { rgba(175, 22, 44, 230) } else if hov_b { rgba(84, 20, 32, 220) } else { rgba(34, 10, 16, 210) })
+    canvas_stroke_round_rect(mut c, 10, by, 48, 48, if b_act { 15 } else { 24 }, 1.2, rgba(210, 62, 82, if b_act { 190 } else { 85 }))
+    draw_bolt_icon(mut c, 34.0, (by + 24).to_f32(), 12.0, if b_act { rgb(255, 240, 200) } else { rgb(235, 174, 130) })
+    add_hit(mut s.hits, 10, by, 48, 48, ACT_CH_BASE + CH_SPEED_BENCH)
+
+    // Vein Lab icon
+    let vy = 210
+    let v_act = s.channel == CH_VEIN_LAB
+    if v_act {
+        canvas_fill_round_rect(mut c, 0, vy + 8, 4, 32, 2, rgb(255, 72, 92))
+    }
+    let hov_v = is_hovered(s, 10, vy, 48, 48)
+    canvas_fill_round_rect(mut c, 10, vy, 48, 48, if v_act { 15 } else { 24 }, if v_act { rgba(175, 22, 44, 230) } else if hov_v { rgba(84, 20, 32, 220) } else { rgba(34, 10, 16, 210) })
+    canvas_stroke_round_rect(mut c, 10, vy, 48, 48, if v_act { 15 } else { 24 }, 1.2, rgba(210, 62, 82, if v_act { 190 } else { 85 }))
+    canvas_fill_circle(mut c, 34.0, (vy + 24).to_f32(), 9.0 + pulse * 2.5, rgb(238, 34, 58))
+    canvas_fill_circle(mut c, 31.0, (vy + 20).to_f32(), 3.0, rgba(255, 215, 220, 210))
+    add_hit(mut s.hits, 10, vy, 48, 48, ACT_CH_BASE + CH_VEIN_LAB)
+
+    // Bottom live heartbeat BPM dial
+    let hy = s.h - 42
+    canvas_glow_circle(mut c, 34.0, hy.to_f32(), 20.0 + pulse * 10.0, 255, 28, 52, (35.0 + pulse * 70.0).to_u32())
+    canvas_fill_circle(mut c, 34.0, hy.to_f32(), 17.0, rgba(34, 8, 13, 230))
+    canvas_stroke_round_rect(mut c, 17, hy - 17, 34, 34, 17, 1.4, rgba(255, 62, 84, (140.0 + pulse * 110.0).to_u32()))
+    draw_text_center(mut c, s.font_sm, "${s.bpm.to_i32()}", 34, hy - 11, rgb(255, 222, 226))
+    draw_text_center(mut c, s.font_sm, "BPM", 34, hy + 1, rgb(210, 96, 112))
+}
+
+priv fn draw_channel_sidebar(mut c: Canvas, mut s: AppState, pulse: f32) {
+    let sx = 68
+    let sw = 228
+    canvas_fill_rect(mut c, sx, 0, sw, s.h, rgba(20, 6, 10, 198))
+    canvas_fill_rect(mut c, sx + sw - 1, 0, 1, s.h, rgba(135, 26, 42, 100))
+
+    // Top server banner
+    canvas_fill_rect_grad_h(mut c, sx, 0, sw - 1, 50, rgba(58, 10, 18, 225), rgba(24, 6, 10, 200))
+    canvas_fill_rect(mut c, sx, 49, sw - 1, 1, rgba(165, 30, 48, 120))
+    let _bt = draw_text(mut c, s.font_bold, "BLOODMOVE", sx + 14, 11, rgb(255, 238, 240))
+    let _bs = draw_text(mut c, s.font_sm, "ARTERIAL ENGINE  v0.1", sx + 14, 30, rgb(218, 116, 130))
+
+    // Channels
+    let y: i32 = 64
+    let _c1 = draw_text(mut c, s.font_sm, "LOCAL TRANSFER", sx + 14, y, rgb(186, 104, 118))
+    y = y + 20
+    draw_channel_row(mut c, mut s, sx + 8, y, sw - 18, CH_QUICK_MOVE, "")
+    y = y + 33
+    let qbadge = if s.jobs.len() > 0 { "${s.jobs.len()}" } else { "" }
+    draw_channel_row(mut c, mut s, sx + 8, y, sw - 18, CH_BATCH_QUEUE, qbadge)
+    y = y + 33
+    draw_channel_row(mut c, mut s, sx + 8, y, sw - 18, CH_DRIVE_HEALTH, "")
+
+    y = y + 48
+    let _c2 = draw_text(mut c, s.font_sm, "NETWORK TRANSFER", sx + 14, y, rgb(186, 104, 118))
+    y = y + 20
+    let pbadge = if s.peers.len() > 0 { "${s.peers.len()}" } else { "" }
+    draw_channel_row(mut c, mut s, sx + 8, y, sw - 18, CH_LAN_RADAR, pbadge)
+    y = y + 33
+    draw_channel_row(mut c, mut s, sx + 8, y, sw - 18, CH_SEND_PEER, "")
+    y = y + 33
+    let rbadge = if s.recv_active { "ON" } else { "" }
+    draw_channel_row(mut c, mut s, sx + 8, y, sw - 18, CH_RECV_VAULT, rbadge)
+
+    y = y + 48
+    let _c3 = draw_text(mut c, s.font_sm, "DIAGNOSTICS", sx + 14, y, rgb(186, 104, 118))
+    y = y + 20
+    draw_channel_row(mut c, mut s, sx + 8, y, sw - 18, CH_SPEED_BENCH, "")
+    y = y + 33
+    draw_channel_row(mut c, mut s, sx + 8, y, sw - 18, CH_VEIN_LAB, "FX")
+
+    // Active Tuning Summary Pill Card above user card
+    let card_y = s.h - 132
+    let src_d = if s.drives.len() > 0 { s.drives[0].drive_kind } else { DRIVE_NVME }
+    let prof = compute_tune_profile(src_d, src_d, false, 4096, s.tune_preset)
+    canvas_fill_round_rect(mut c, sx + 10, card_y, sw - 22, 58, 8, rgba(36, 10, 16, 210))
+    canvas_stroke_round_rect(mut c, sx + 10, card_y, sw - 22, 58, 8, 1.0, rgba(165, 34, 52, 130))
+    let _pt = draw_text(mut c, s.font_sm, "HW TUNER: ${tune_preset_name(s.tune_preset)}", sx + 18, card_y + 8, rgb(255, 166, 178))
+    let _ps = draw_text(mut c, s.font_mono, "${prof.chunk_bytes / 1048576}MB  QD${prof.queue_depth}  W${prof.file_workers}  ${if prof.use_no_buffering { "DMA" } else { "SEQ" }}", sx + 18, card_y + 28, rgb(230, 212, 216))
+    add_hit(mut s.hits, sx + 10, card_y, sw - 22, 58, ACT_TUNE_CYCLE)
+
+    // Bottom Discord-like User/System Hardware Card
+    let uy = s.h - 62
+    canvas_fill_rect(mut c, sx, uy, sw - 1, 62, rgba(14, 4, 7, 238))
+    canvas_fill_rect(mut c, sx, uy, sw - 1, 1, rgba(155, 30, 46, 120))
+    canvas_glow_circle(mut c, (sx + 28).to_f32(), (uy + 31).to_f32(), 18.0 + pulse * 6.0, 225, 24, 48, 80)
+    canvas_fill_circle(mut c, (sx + 28).to_f32(), (uy + 31).to_f32(), 16.0, rgb(172, 20, 40))
+    draw_blood_drop_icon(mut c, (sx + 28).to_f32(), (uy + 31).to_f32(), 8.5, rgb(255, 232, 236), false)
+    canvas_fill_circle(mut c, (sx + 40).to_f32(), (uy + 42).to_f32(), 5.5, rgb(14, 4, 7))
+    canvas_fill_circle(mut c, (sx + 40).to_f32(), (uy + 42).to_f32(), 4.0, rgb(64, 214, 118))
+
+    let _un = draw_text_clip(mut c, s.font_bold, s.hostname, sx + 52, uy + 14, 146, rgb(255, 238, 240))
+    let _us = draw_text_clip(mut c, s.font_sm, "${drive_kind_name(src_d)}  ·  ${s.bpm.to_i32()} BPM", sx + 52, uy + 35, 160, rgb(198, 122, 134))
+}
+
+priv fn draw_right_rail(mut c: Canvas, mut s: AppState, pulse: f32) {
+    let rw = 216
+    let rx = s.w - rw
+    canvas_fill_rect(mut c, rx, 0, rw, s.h, rgba(18, 5, 9, 194))
+    canvas_fill_rect(mut c, rx, 0, 1, s.h, rgba(135, 26, 42, 100))
+
+    let y: i32 = 16
+    let _h1 = draw_text(mut c, s.font_sm, "DETECTED DRIVES — ${s.drives.len()}", rx + 14, y, rgb(186, 104, 118))
+    y = y + 24
+
+    let d_count = s.drives.len()
+    let di: u64 = 0
+    while di < d_count && di < 6 {
+        let d = s.drives[di]
+        canvas_fill_round_rect(mut c, rx + 10, y, rw - 20, 48, 7, rgba(36, 10, 16, 165))
+        canvas_stroke_round_rect(mut c, rx + 10, y, rw - 20, 48, 7, 1.0, rgba(125, 28, 44, 95))
+        let col = if d.drive_kind == DRIVE_NVME {
+            rgb(255, 86, 106)
+        } else if d.drive_kind == DRIVE_SATA_SSD {
+            rgb(245, 178, 78)
+        } else if d.drive_kind == DRIVE_HDD {
+            rgb(122, 184, 245)
+        } else {
+            rgb(188, 148, 232)
+        }
+        draw_drive_icon(mut c, rx + 28, y + 24, 20, col, rgb(74, 224, 130))
+        let _dl = draw_text(mut c, s.font_bold, d.letter, rx + 46, y + 8, rgb(252, 232, 236))
+        let _p = draw_pill(mut c, s.font_sm, rx + 70, y + 6, drive_kind_short(d.drive_kind), rgba(145, 22, 42, 195), rgb(255, 234, 238), rgba(220, 62, 82, 140))
+        let free_txt = if d.total_bytes > 0 { "${format_bytes(d.free_bytes)} free" } else { bus_type_name(d.bus_type) }
+        let _df = draw_text_clip(mut c, s.font_sm, free_txt, rx + 46, y + 28, 142, rgb(192, 152, 160))
+        y = y + 54
+        di = di + 1
+    }
+
+    y = y + 10
+    let _h2 = draw_text(mut c, s.font_sm, "LAN PEERS — ${s.peers.len()}", rx + 14, y, rgb(186, 104, 118))
+    y = y + 22
+    if s.peers.len() == 0 {
+        let _np = draw_text(mut c, s.font_sm, "No peers detected yet", rx + 14, y, rgb(146, 102, 112))
+        y = y + 24
+    } else {
+        let pi: u64 = 0
+        while pi < s.peers.len() && pi < 4 {
+            let p = s.peers[pi]
+            canvas_fill_round_rect(mut c, rx + 10, y, rw - 20, 40, 6, rgba(36, 10, 16, 165))
+            canvas_fill_circle(mut c, (rx + 24).to_f32(), (y + 20).to_f32(), 4.5, rgb(64, 214, 118))
+            let _pn = draw_text_clip(mut c, s.font_md, p.name, rx + 36, y + 5, 148, rgb(248, 228, 232))
+            let _pi = draw_text_clip(mut c, s.font_sm, "${p.ip}:${p.port}", rx + 36, y + 22, 148, rgb(182, 132, 142))
+            y = y + 46
+            pi = pi + 1
+        }
+    }
+
+    // Bottom live arterial telemetry box
+    let ty = s.h - 156
+    canvas_fill_round_rect(mut c, rx + 10, ty, rw - 20, 144, 9, rgba(28, 7, 12, 215))
+    canvas_stroke_round_rect(mut c, rx + 10, ty, rw - 20, 144, 9, 1.0, rgba(168, 32, 50, 125))
+    let _th = draw_text(mut c, s.font_sm, "ARTERY TELEMETRY", rx + 20, ty + 10, rgb(255, 142, 158))
+    canvas_fill_circle(mut c, (rx + rw - 24).to_f32(), (ty + 16).to_f32(), 3.8 + pulse * 1.5, rgb(255, 58, 78))
+
+    let _t1 = draw_text(mut c, s.font_sm, "Peak Speed", rx + 20, ty + 34, rgb(176, 132, 140))
+    let _v1 = draw_text(mut c, s.font_mono, format_speed(s.peak_speed_mbs), rx + 102, ty + 34, rgb(255, 226, 230))
+    let _t2 = draw_text(mut c, s.font_sm, "Moved Total", rx + 20, ty + 56, rgb(176, 132, 140))
+    let _v2 = draw_text(mut c, s.font_mono, format_bytes(s.total_moved_bytes), rx + 102, ty + 56, rgb(255, 226, 230))
+    let _t3 = draw_text(mut c, s.font_sm, "Files Done", rx + 20, ty + 78, rgb(176, 132, 140))
+    let _v3 = draw_text(mut c, s.font_mono, "${s.total_files_done}", rx + 102, ty + 78, rgb(255, 226, 230))
+    let _t4 = draw_text(mut c, s.font_sm, "Heartbeat", rx + 20, ty + 100, rgb(176, 132, 140))
+    let _v4 = draw_text(mut c, s.font_mono, "${s.bpm.to_i32()} BPM", rx + 102, ty + 100, rgb(255, 98, 118))
+    let _t5 = draw_text(mut c, s.font_sm, "FNV Verify", rx + 20, ty + 120, rgb(176, 132, 140))
+    let _v5 = draw_text(mut c, s.font_mono, if s.verify_hash { "ON" } else { "FAST" }, rx + 102, ty + 120, if s.verify_hash { rgb(82, 222, 136) } else { rgb(245, 192, 92) })
+}
+
+priv fn draw_job_row(mut c: Canvas, s: AppState, x: i32, y: i32, w: i32, j: TransferJob) {
+    canvas_fill_round_rect(mut c, x, y, w, 52, 8, rgba(32, 9, 14, 185))
+    canvas_stroke_round_rect(mut c, x, y, w, 52, 8, 1.0, rgba(128, 28, 44, 95))
+
+    let avatar_col = if j.status == ST_INSTANT {
+        rgb(198, 122, 255)
+    } else if j.status == ST_DONE {
+        if j.is_net { rgb(66, 186, 245) } else { rgb(224, 34, 56) }
+    } else if j.status == ST_ERROR {
+        rgb(255, 78, 78)
+    } else {
+        rgb(245, 178, 66)
+    }
+    canvas_fill_circle(mut c, (x + 26).to_f32(), (y + 26).to_f32(), 15.0, avatar_col)
+    if j.status == ST_DONE || j.status == ST_INSTANT {
+        draw_check_icon(mut c, (x + 26).to_f32(), (y + 26).to_f32(), 8.0, rgb(255, 245, 246))
+    } else {
+        draw_blood_drop_icon(mut c, (x + 26).to_f32(), (y + 26).to_f32(), 7.5, rgb(255, 245, 246), false)
+    }
+
+    let _nm = draw_text_clip(mut c, s.font_bold, j.name, x + 52, y + 7, w - 280, rgb(255, 236, 240))
+    let badge_tx = if j.status == ST_INSTANT {
+        "O(1) INSTANT"
+    } else if j.is_net {
+        "LAN VERIFIED"
+    } else if j.status == ST_ERROR {
+        "FAILED"
+    } else {
+        "COPIED"
+    }
+    let bbg = if j.status == ST_INSTANT {
+        rgba(128, 48, 188, 210)
+    } else if j.is_net {
+        rgba(34, 108, 168, 210)
+    } else if j.status == ST_ERROR {
+        rgba(198, 28, 38, 220)
+    } else {
+        rgba(182, 24, 44, 210)
+    }
+    let _bw = draw_pill(mut c, s.font_sm, x + w - 112, y + 7, badge_tx, bbg, rgb(255, 244, 246), rgba(255, 255, 255, 45))
+
+    let sub = "${format_bytes(j.size_bytes)}  ·  ${j.note}  ·  ${format_f2(j.elapsed_ms)} ms"
+    let _sb = draw_text_clip(mut c, s.font_sm, sub, x + 52, y + 29, w - 200, rgb(198, 154, 162))
+    let _sp = draw_text(mut c, s.font_mono, format_speed(j.speed_mbs), x + w - 196, y + 30, rgb(255, 162, 176))
+}
+
+priv fn draw_quick_move_view(mut c: Canvas, mut s: AppState, vx: i32, vy: i32, vw: i32, vh: i32, pulse: f32) {
+    let pad = 20
+    let x = vx + pad
+    let w = vw - pad * 2
+    let y = vy + 16
+
+    // Source & Destination Glass Deck
+    canvas_fill_round_rect(mut c, x, y, w, 176, 12, rgba(20, 6, 10, 224))
+    canvas_stroke_round_rect(mut c, x, y, w, 176, 12, 1.3, rgba(185, 36, 56, 145))
+
+    let col_w = (w - 86) / 2
+    // Source card
+    canvas_fill_round_rect(mut c, x + 16, y + 16, col_w, 92, 9, rgba(38, 11, 17, 212))
+    canvas_stroke_round_rect(mut c, x + 16, y + 16, col_w, 92, 9, 1.0, rgba(145, 32, 48, 125))
+    let _sl = draw_text(mut c, s.font_sm, "SOURCE  (OR DRAG & DROP ANY FILE/FOLDER HERE)", x + 28, y + 26, rgb(255, 146, 162))
+    let src_disp = if s.src_path.len() > 0 { s.src_path.clone() } else { "Drop files onto window or click Pick below..." }
+    let _sp = draw_text_clip(mut c, s.font_mono, src_disp, x + 28, y + 48, col_w - 24, if s.src_path.len() > 0 { rgb(255, 236, 240) } else { rgb(172, 126, 136) })
+    draw_button(mut c, mut s, x + 28, y + 72, 108, 28, "Pick File", false, false, ACT_PICK_SRC_FILE)
+    draw_button(mut c, mut s, x + 144, y + 72, 114, 28, "Pick Folder", false, false, ACT_PICK_SRC_FOLDER)
+
+    // Center Swap arrow button
+    let sx = x + 16 + col_w + 10
+    draw_button(mut c, mut s, sx, y + 46, 34, 34, "<>", false, false, ACT_SWAP_PATHS)
+
+    // Destination card
+    let dx = x + 16 + col_w + 54
+    canvas_fill_round_rect(mut c, dx, y + 16, col_w, 92, 9, rgba(38, 11, 17, 212))
+    canvas_stroke_round_rect(mut c, dx, y + 16, col_w, 92, 9, 1.0, rgba(145, 32, 48, 125))
+    let _dl = draw_text(mut c, s.font_sm, "DESTINATION FOLDER", dx + 12, y + 26, rgb(255, 146, 162))
+    let dst_disp = if s.dst_path.len() > 0 { s.dst_path.clone() } else { "Select destination folder..." }
+    let _dp = draw_text_clip(mut c, s.font_mono, dst_disp, dx + 12, y + 48, col_w - 24, if s.dst_path.len() > 0 { rgb(255, 236, 240) } else { rgb(172, 126, 136) })
+    draw_button(mut c, mut s, dx + 12, y + 72, 116, 28, "Choose Dest", false, false, ACT_PICK_DST_FOLDER)
+    let same_vol = s.src_path.len() > 0 && s.dst_path.len() > 0 && path_same_volume(s.src_path, s.dst_path) && s.mode == MODE_MOVE
+    if same_vol {
+        let _pw = draw_pill(mut c, s.font_sm, dx + 136, y + 76, "O(1) RENAME", rgba(118, 38, 178, 215), rgb(250, 232, 255), rgba(205, 115, 255, 155))
+    }
+
+    // Bottom Action Row inside Deck
+    let ay = y + 122
+    draw_button(mut c, mut s, x + 16, ay, 184, 38, if s.mode == MODE_MOVE { "PULSE MOVE" } else if s.mode == MODE_COPY { "PULSE COPY" } else { "LAN SEND" }, true, false, ACT_RUN_TRANSFER)
+    draw_button(mut c, mut s, x + 210, ay, 118, 38, "Quick Demo", false, false, ACT_TEST_DEMO_MOVE)
+    draw_button(mut c, mut s, x + 336, ay, 136, 38, if s.verify_hash { "FNV Hash: ON" } else { "FNV Hash: OFF" }, false, s.verify_hash, ACT_TOGGLE_HASH)
+    let _st = draw_text_clip(mut c, s.font_sm, s.status_line, x + 484, ay + 11, w - 500, rgb(255, 198, 206))
+
+    // Live Arterial Transfer Vessel Progress Bar!
+    let bar_y = y + 190
+    let _bl = draw_text(mut c, s.font_sm, "ARTERIAL TRANSFER VESSEL", x + 2, bar_y, rgb(235, 134, 148))
+    let _bp = draw_text(mut c, s.font_mono, "${(s.live_progress * 100.0).to_i32()}%  ·  ${format_speed(s.last_speed_mbs)}", x + w - 180, bar_y, rgb(255, 198, 206))
+    draw_arterial_vessel_bar(mut c, x, bar_y + 20, w, 24, s.live_progress, s.t_sec, s.bpm, s.last_speed_mbs)
+
+    // Throughput Sparkline + 4 Compact Metrics Row
+    let row_y = bar_y + 58
+    let graph_w = (w * 58) / 100
+    canvas_fill_round_rect(mut c, x, row_y, graph_w, 128, 10, rgba(18, 5, 9, 222))
+    canvas_stroke_round_rect(mut c, x, row_y, graph_w, 128, 10, 1.0, rgba(162, 32, 48, 120))
+    let _gl = draw_text(mut c, s.font_sm, "LIVE THROUGHPUT PULSE (MB/s)", x + 14, row_y + 10, rgb(238, 138, 152))
+    let max_s = if s.peak_speed_mbs > 3200.0 {
+        3200.0
+    } else if s.peak_speed_mbs > 100.0 {
+        s.peak_speed_mbs.to_f32() * 1.12
+    } else {
+        500.0
+    }
+    draw_sparkline(mut c, s.speed_hist.view_of(), s.hist_count, x + 12, row_y + 30, graph_w - 24, 86, max_s, rgb(255, 62, 84), 220, 22, 44)
+
+    let mx = x + graph_w + 14
+    let mw = w - graph_w - 14
+    let tw = (mw - 10) / 2
+    // 4 metric tiles
+    let t0_bg = rgba(34, 9, 15, 208)
+    let t0_bd = rgba(162, 32, 48, 115)
+    canvas_fill_round_rect(mut c, mx, row_y, tw, 59, 8, t0_bg)
+    canvas_stroke_round_rect(mut c, mx, row_y, tw, 59, 8, 1.0, t0_bd)
+    let _m1 = draw_text(mut c, s.font_sm, "LAST SPEED", mx + 12, row_y + 10, rgb(188, 124, 136))
+    let _v1 = draw_text(mut c, s.font_bold, format_speed(s.last_speed_mbs), mx + 12, row_y + 29, rgb(255, 232, 236))
+
+    canvas_fill_round_rect(mut c, mx + tw + 10, row_y, tw, 59, 8, t0_bg)
+    canvas_stroke_round_rect(mut c, mx + tw + 10, row_y, tw, 59, 8, 1.0, t0_bd)
+    let _m2 = draw_text(mut c, s.font_sm, "PEAK SPEED", mx + tw + 22, row_y + 10, rgb(188, 124, 136))
+    let _v2 = draw_text(mut c, s.font_bold, format_speed(s.peak_speed_mbs), mx + tw + 22, row_y + 29, rgb(255, 116, 132))
+
+    canvas_fill_round_rect(mut c, mx, row_y + 69, tw, 59, 8, t0_bg)
+    canvas_stroke_round_rect(mut c, mx, row_y + 69, tw, 59, 8, 1.0, t0_bd)
+    let _m3 = draw_text(mut c, s.font_sm, "HEARTBEAT", mx + 12, row_y + 79, rgb(188, 124, 136))
+    let _v3 = draw_text(mut c, s.font_bold, "${s.bpm.to_i32()} BPM", mx + 12, row_y + 98, rgb(255, 92, 112))
+    canvas_glow_circle(mut c, (mx + tw - 18).to_f32(), (row_y + 98).to_f32(), 12.0 + pulse * 6.0, 255, 32, 56, 70)
+
+    canvas_fill_round_rect(mut c, mx + tw + 10, row_y + 69, tw, 59, 8, t0_bg)
+    canvas_stroke_round_rect(mut c, mx + tw + 10, row_y + 69, tw, 59, 8, 1.0, t0_bd)
+    let _m4 = draw_text(mut c, s.font_sm, "LAST HASH", mx + tw + 22, row_y + 79, rgb(188, 124, 136))
+    let _v4 = draw_text(mut c, s.font_mono, if s.last_hash != 0 { format_hex_u64_short(s.last_hash) } else { "READY" }, mx + tw + 22, row_y + 99, rgb(118, 224, 152))
+
+    // Recent Transfer Feed
+    let fy = row_y + 144
+    canvas_fill_round_rect(mut c, x, fy - 4, 214, 22, 6, rgba(16, 4, 8, 195))
+    let _fh = draw_text(mut c, s.font_sm, "RECENT ARTERIAL TRANSFERS", x + 10, fy, rgb(235, 148, 162))
+    if s.jobs.len() > 0 {
+        draw_button(mut c, mut s, x + w - 82, fy - 5, 82, 24, "Clear", false, false, ACT_CLEAR_FEED)
+    }
+    let jy = fy + 24
+    let max_rows = (vy + vh - jy - 8) / 58
+    if s.jobs.len() == 0 {
+        canvas_fill_round_rect(mut c, x, jy, w, 62, 9, rgba(26, 7, 12, 175))
+        canvas_stroke_round_rect(mut c, x, jy, w, 62, 9, 1.0, rgba(130, 30, 44, 95))
+        draw_text_center(mut c, s.font_md, "No transfers yet — click Quick Demo, drag a file in, or hit Pulse Move.", x + w / 2, jy + 22, rgb(198, 146, 156))
+    } else {
+        let shown = 0
+        let idx = s.jobs.len()
+        while idx > 0 && shown < max_rows {
+            idx = idx - 1
+            draw_job_row(mut c, s, x, jy + shown * 58, w, s.jobs[idx])
+            shown = shown + 1
+        }
+    }
+}
+
+priv fn draw_bench_view(mut c: Canvas, mut s: AppState, vx: i32, vy: i32, vw: i32, _vh: i32) {
+    let x = vx + 22
+    let w = vw - 44
+    let y = vy + 18
+
+    canvas_fill_round_rect(mut c, x, y, w, 108, 12, rgba(24, 7, 11, 210))
+    canvas_stroke_round_rect(mut c, x, y, w, 108, 12, 1.2, rgba(190, 36, 56, 145))
+    let _ht = draw_text(mut c, s.font_lg, "Hardware Transfer Benchmark", x + 20, y + 16, rgb(255, 236, 240))
+    let _hs = draw_text_clip(mut c, s.font_md, "Real speed comparison: Naive 64KB vs Overlapped Seq vs Direct DMA vs O(1) Move", x + 20, y + 48, w - 40, rgb(212, 162, 172))
+    draw_button(mut c, mut s, x + w - 372, y + 66, 184, 32, "Run 64MB Disk Bench", true, false, ACT_RUN_BENCH)
+    draw_button(mut c, mut s, x + w - 176, y + 66, 156, 32, "Run LAN Loopback", false, false, ACT_RUN_NET_BENCH)
+
+    let by = y + 128
+    canvas_fill_round_rect(mut c, x, by, w, 330, 12, rgba(22, 6, 10, 206))
+    canvas_stroke_round_rect(mut c, x, by, w, 330, 12, 1.0, rgba(162, 32, 48, 120))
+
+    if !s.bench.has_data && s.bench.net_loopback_mbs <= 0.01 {
+        draw_text_center(mut c, s.font_bold, "Click 'Run 64MB Disk Bench' to measure your real drive hardware!", x + w / 2, by + 146, rgb(232, 178, 188))
+        return
+    }
+
+    let max_mbs = s.bench.naive_mbs
+    if s.bench.tuned_mbs > max_mbs { max_mbs = s.bench.tuned_mbs }
+    if s.bench.direct_mbs > max_mbs { max_mbs = s.bench.direct_mbs }
+    if s.bench.net_loopback_mbs > max_mbs { max_mbs = s.bench.net_loopback_mbs }
+    if max_mbs < 10.0 { max_mbs = 100.0 }
+
+    let bar_max = w - 260
+    let ry = by + 26
+    // Row 1: Naive 64KB
+    let _l1 = draw_text(mut c, s.font_bold, "Naive 64 KB Buffered", x + 22, ry, rgb(198, 168, 174))
+    let _v1 = draw_text(mut c, s.font_mono, "${format_speed(s.bench.naive_mbs)}  (${format_f1(s.bench.naive_ms)} ms)", x + w - 220, ry, rgb(208, 182, 188))
+    let w1 = clamp_i32(((s.bench.naive_mbs / max_mbs) * bar_max.to_f64()).to_i32(), 8, bar_max)
+    canvas_fill_round_rect(mut c, x + 22, ry + 24, bar_max, 22, 11, rgba(46, 16, 22, 200))
+    canvas_fill_round_rect(mut c, x + 22, ry + 24, w1, 22, 11, rgb(118, 86, 94))
+
+    // Row 2: BloodMove Tuned Overlapped Sequential
+    ry = ry + 68
+    let _l2 = draw_text(mut c, s.font_bold, "BloodMove HW-Tuned Overlapped (Pre-alloc + Seq)", x + 22, ry, rgb(255, 228, 232))
+    let _v2 = draw_text(mut c, s.font_mono, "${format_speed(s.bench.tuned_mbs)}  (${format_f1(s.bench.tuned_ms)} ms)", x + w - 220, ry, rgb(255, 162, 176))
+    let w2 = clamp_i32(((s.bench.tuned_mbs / max_mbs) * bar_max.to_f64()).to_i32(), 8, bar_max)
+    draw_arterial_vessel_bar(mut c, x + 22, ry + 24, w2, 22, 1.0, s.t_sec, s.bpm, s.bench.tuned_mbs)
+
+    // Row 3: BloodMove Direct Unbuffered DMA
+    ry = ry + 68
+    let _l3 = draw_text(mut c, s.font_bold, "BloodMove Direct DMA (NO_BUFFERING 4MB Aligned)", x + 22, ry, rgb(255, 228, 232))
+    let _v3 = draw_text(mut c, s.font_mono, "${format_speed(s.bench.direct_mbs)}  (${format_f1(s.bench.direct_ms)} ms)", x + w - 220, ry, rgb(255, 198, 132))
+    let w3 = clamp_i32(((s.bench.direct_mbs / max_mbs) * bar_max.to_f64()).to_i32(), 8, bar_max)
+    canvas_fill_round_rect(mut c, x + 22, ry + 24, bar_max, 22, 11, rgba(46, 16, 22, 200))
+    canvas_fill_round_rect(mut c, x + 22, ry + 24, w3, 22, 11, rgb(228, 108, 42))
+
+    // Row 4: LAN Loopback
+    ry = ry + 68
+    let _l4 = draw_text(mut c, s.font_bold, "BloodMove LAN TCP (4MB Buffers + Verify)", x + 22, ry, rgb(188, 228, 255))
+    let _v4 = draw_text(mut c, s.font_mono, if s.bench.net_loopback_mbs > 0.01 { "${format_speed(s.bench.net_loopback_mbs)}  (${format_f1(s.bench.net_loopback_ms)} ms)" } else { "Not run yet" }, x + w - 220, ry, rgb(142, 212, 255))
+    canvas_fill_round_rect(mut c, x + 22, ry + 24, bar_max, 22, 11, rgba(22, 32, 46, 200))
+    if s.bench.net_loopback_mbs > 0.01 {
+        let w4 = clamp_i32(((s.bench.net_loopback_mbs / max_mbs) * bar_max.to_f64()).to_i32(), 8, bar_max)
+        canvas_fill_round_rect(mut c, x + 22, ry + 24, w4, 22, 11, rgb(52, 152, 232))
+    }
+
+    // Bottom speedup + atomic move callout
+    ry = ry + 66
+    let _sp = draw_pill(mut c, s.font_bold, x + 22, ry, "PEAK SPEEDUP: ${format_f2(s.bench.speedup_vs_naive)}x vs Naive", rgba(188, 20, 44, 230), rgb(255, 240, 242), rgba(255, 96, 114, 185))
+    let _am = draw_pill(mut c, s.font_bold, x + 266, ry, "O(1) SAME-VOL MOVE: ${format_f2(s.bench.atomic_ms)} ms", rgba(112, 34, 168, 220), rgb(250, 236, 255), rgba(205, 115, 255, 165))
+}
+
+priv fn draw_network_view(mut c: Canvas, mut s: AppState, vx: i32, vy: i32, vw: i32, vh: i32) {
+    let x = vx + 22
+    let w = vw - 44
+    let y = vy + 18
+
+    canvas_fill_round_rect(mut c, x, y, w, 134, 12, rgba(24, 7, 11, 210))
+    canvas_stroke_round_rect(mut c, x, y, w, 134, 12, 1.2, rgba(185, 36, 56, 145))
+    let _ht = draw_text(mut c, s.font_lg, if s.channel == CH_RECV_VAULT { "Receive Vault" } else if s.channel == CH_SEND_PEER { "Send to LAN Peer" } else { "LAN Peer Radar" }, x + 20, y + 14, rgb(255, 236, 240))
+    let _hs = draw_text_clip(mut c, s.font_mono, "Node: ${s.hostname}   Port: ${BM_NET_PORT}   Target: ${s.target_ip}:${s.target_port}   Vault: ${s.vault_path}", x + 20, y + 48, w - 40, rgb(198, 158, 168))
+
+    draw_button(mut c, mut s, x + 20, y + 80, 174, 36, if s.recv_active { "Stop Receiver" } else { "Start Receiver" }, s.recv_active, s.recv_active, ACT_TOGGLE_RECV)
+    draw_button(mut c, mut s, x + 204, y + 80, 146, 36, "Pulse Beacon", false, false, ACT_SEND_BEACON)
+    draw_button(mut c, mut s, x + 360, y + 80, 162, 36, if s.use_transmit_file { "Zero-Copy: ON" } else { "Zero-Copy: OFF" }, false, s.use_transmit_file, ACT_TOGGLE_ZC)
+    draw_button(mut c, mut s, x + 532, y + 80, 138, 36, "Set Vault", false, false, ACT_PICK_VAULT)
+
+    let py = y + 150
+    canvas_fill_round_rect(mut c, x, py, w, 108, 10, rgba(28, 8, 13, 206))
+    canvas_stroke_round_rect(mut c, x, py, w, 108, 10, 1.0, rgba(162, 32, 48, 125))
+    let _st = draw_text(mut c, s.font_sm, "DIRECT TCP SEND  (4MB SO_SNDBUF / SO_RCVBUF + TCP_NODELAY + FNV-1a VERIFY)", x + 18, py + 12, rgb(255, 148, 164))
+    let _sf = draw_text_clip(mut c, s.font_mono, "File: ${if s.src_path.len() > 0 { s.src_path.clone() } else { "(Pick a file first)" }}", x + 18, py + 34, w - 36, rgb(248, 224, 228))
+    draw_button(mut c, mut s, x + 18, py + 60, 152, 34, "SEND OVER LAN", true, false, ACT_NET_SEND_NOW)
+    draw_button(mut c, mut s, x + 180, py + 60, 128, 34, "Pick File", false, false, ACT_PICK_SRC_FILE)
+    draw_button(mut c, mut s, x + 318, py + 60, 134, 34, "Use Loopback", false, false, ACT_IP_LOCAL)
+    draw_button(mut c, mut s, x + 462, py + 60, 120, 34, "Paste IP", false, false, ACT_IP_PASTE)
+
+    let ly = py + 124
+    let _lh = draw_text(mut c, s.font_sm, "DISCOVERED PEERS & RECENT NETWORK TRANSFERS", x + 2, ly, rgb(210, 122, 136))
+    let cur_y = ly + 22
+    let pi: u64 = 0
+    while pi < s.peers.len() && cur_y + 48 < vy + vh {
+        let p = s.peers[pi]
+        canvas_fill_round_rect(mut c, x, cur_y, w, 44, 8, rgba(34, 12, 18, 200))
+        canvas_fill_circle(mut c, (x + 22).to_f32(), (cur_y + 22).to_f32(), 5.0, rgb(64, 214, 118))
+        let _pn = draw_text(mut c, s.font_bold, "${p.name}   (${p.ip}:${p.port})", x + 38, cur_y + 12, rgb(255, 232, 236))
+        let _pt = draw_pill(mut c, s.font_sm, x + w - 98, cur_y + 12, p.drive_tag, rgba(36, 108, 168, 210), rgb(240, 248, 255), rgba(100, 185, 255, 130))
+        cur_y = cur_y + 50
+        pi = pi + 1
+    }
+    let ji = s.jobs.len()
+    while ji > 0 && cur_y + 56 < vy + vh {
+        ji = ji - 1
+        if s.jobs[ji].is_net {
+            draw_job_row(mut c, s, x, cur_y, w, s.jobs[ji])
+            cur_y = cur_y + 58
+        }
+    }
+}
+
+priv fn draw_drives_view(mut c: Canvas, mut s: AppState, vx: i32, vy: i32, vw: i32, _vh: i32) {
+    let x = vx + 22
+    let w = vw - 44
+    let y = vy + 18
+    draw_button(mut c, mut s, x + w - 146, y, 146, 32, "Rescan Drives", false, false, ACT_REFRESH_DRIVES)
+    let _ht = draw_text(mut c, s.font_lg, "Physical Drive Hardware Probe", x, y + 2, rgb(255, 236, 240))
+    let cy = y + 48
+    let i: u64 = 0
+    while i < s.drives.len() && i < 6 {
+        let d = s.drives[i]
+        let p = compute_tune_profile(d.drive_kind, d.drive_kind, false, d.physical_sector, TUNE_AUTO)
+        canvas_fill_round_rect(mut c, x, cy, w, 92, 10, rgba(24, 7, 11, 208))
+        canvas_stroke_round_rect(mut c, x, cy, w, 92, 10, 1.1, rgba(175, 34, 52, 135))
+        let _dl = draw_text(mut c, s.font_lg, "${d.letter}  ${d.model}", x + 18, cy + 12, rgb(255, 234, 238))
+        let _b = draw_pill(mut c, s.font_sm, x + w - 104, cy + 14, drive_kind_name(d.drive_kind), rgba(182, 24, 44, 215), rgb(255, 240, 242), rgba(255, 92, 112, 165))
+        let info = "Bus: ${bus_type_name(d.bus_type)}  ·  Seek Penalty: ${if d.seek_penalty == 0 { "NO (SSD/Flash)" } else if d.seek_penalty == 1 { "YES (HDD)" } else { "Unknown" }}  ·  Sector: ${d.logical_sector}B/${d.physical_sector}B  ·  Disk #${d.disk_number}"
+        let _in = draw_text_clip(mut c, s.font_mono, info, x + 18, cy + 44, w - 36, rgb(208, 164, 174))
+        let tune = "Optimal BloodMove Policy:  Chunk ${p.chunk_bytes / 1048576} MB  ·  QD${p.queue_depth}  ·  ${p.file_workers} Workers  ·  ${if p.use_no_buffering { "FILE_FLAG_NO_BUFFERING" } else { "FILE_FLAG_SEQUENTIAL_SCAN" }}"
+        let _tn = draw_text_clip(mut c, s.font_sm, tune, x + 18, cy + 66, w - 36, rgb(255, 146, 162))
+        cy = cy + 104
+        i = i + 1
+    }
+}
+
+priv fn draw_vein_lab_view(mut c: Canvas, mut s: AppState, vx: i32, vy: i32, vw: i32, vh: i32) {
+    // Minimal translucent HUD pinned to bottom so user can admire the full pulsing vein canvas!
+    let x = vx + 26
+    let w = vw - 52
+    let y = vy + vh - 126
+    canvas_fill_round_rect(mut c, x, y, w, 102, 14, rgba(16, 4, 8, 178))
+    canvas_stroke_round_rect(mut c, x, y, w, 102, 14, 1.2, rgba(220, 40, 62, 145))
+    let _ht = draw_text(mut c, s.font_bold, "Pure-Blood Procedural Vein & Dermal Texture Engine", x + 20, y + 14, rgb(255, 232, 236))
+    let _hs = draw_text(mut c, s.font_sm, "Murray's Law bifurcating vessels · Normal-mapped cylindrical glow · Lub-dub systolic waves · Wet clearcoat speculars", x + 20, y + 36, rgb(212, 148, 158))
+    draw_button(mut c, mut s, x + 20, y + 58, 96, 32, "65 BPM", false, s.target_bpm < 80.0, ACT_BPM_65)
+    draw_button(mut c, mut s, x + 126, y + 58, 96, 32, "110 BPM", false, s.target_bpm >= 80.0 && s.target_bpm < 130.0, ACT_BPM_110)
+    draw_button(mut c, mut s, x + 232, y + 58, 96, 32, "155 BPM", false, s.target_bpm >= 130.0 && s.target_bpm < 175.0, ACT_BPM_155)
+    draw_button(mut c, mut s, x + 338, y + 58, 96, 32, "195 BPM", true, s.target_bpm >= 175.0, ACT_BPM_195)
+    draw_button(mut c, mut s, x + 448, y + 58, 142, 32, "Glow: ${format_f1(s.vein_intensity.to_f64())}x", false, false, ACT_INTENSITY_CYCLE)
+}
+
+pub fn render_app_ui(mut c: Canvas, mut s: AppState) {
+    s.hits.clear()
+    let pulse = cardiac_wave(s.t_sec * (s.bpm / 60.0))
+
+    draw_server_rail(mut c, mut s, pulse)
+    draw_channel_sidebar(mut c, mut s, pulse)
+    draw_right_rail(mut c, mut s, pulse)
+
+    let vx = 296
+    let vw = s.w - 296 - 216
+    // Top Channel Header Bar (Discord style!)
+    canvas_fill_rect(mut c, vx, 0, vw, 50, rgba(16, 4, 8, 204))
+    canvas_fill_rect(mut c, vx, 49, vw, 1, rgba(155, 30, 48, 118))
+    let _hn = draw_text(mut c, s.font_bold, "#", vx + 16, 14, rgb(255, 76, 94))
+    let _ht = draw_text(mut c, s.font_bold, channel_title(s.channel), vx + 34, 14, rgb(255, 238, 240))
+    let _hd = draw_text_clip(mut c, s.font_sm, channel_desc(s.channel), vx + 162, 18, vw - 420, rgb(186, 134, 144))
+
+    // Top-right Mode switch chips
+    let mx = vx + vw - 224
+    draw_button(mut c, mut s, mx, 11, 68, 28, "MOVE", false, s.mode == MODE_MOVE, ACT_MODE_MOVE)
+    draw_button(mut c, mut s, mx + 74, 11, 68, 28, "COPY", false, s.mode == MODE_COPY, ACT_MODE_COPY)
+    draw_button(mut c, mut s, mx + 148, 11, 62, 28, "NET", false, s.mode == MODE_NET_SEND, ACT_MODE_NET)
+
+    let vy = 50
+    let vh = s.h - 50
+    if s.channel == CH_QUICK_MOVE {
+        draw_quick_move_view(mut c, mut s, vx, vy, vw, vh, pulse)
+    } else if s.channel == CH_BATCH_QUEUE {
+        let x = vx + 22
+        let w = vw - 44
+        let y = vy + 18
+        let _qh = draw_text(mut c, s.font_lg, "Transfer Queue & Verified History (${s.jobs.len()})", x, y, rgb(255, 236, 240))
+        let jy = y + 40
+        let i = s.jobs.len()
+        let row = 0
+        while i > 0 && jy + row * 58 + 56 < vy + vh {
+            i = i - 1
+            draw_job_row(mut c, s, x, jy + row * 58, w, s.jobs[i])
+            row = row + 1
+        }
+        if s.jobs.len() == 0 {
+            draw_text_center(mut c, s.font_md, "Queue is empty. Run a transfer or Quick Demo from #quick-move.", x + w / 2, jy + 80, rgb(198, 148, 158))
+        }
+    } else if s.channel == CH_DRIVE_HEALTH {
+        draw_drives_view(mut c, mut s, vx, vy, vw, vh)
+    } else if s.channel == CH_SPEED_BENCH {
+        draw_bench_view(mut c, mut s, vx, vy, vw, vh)
+    } else if s.channel == CH_LAN_RADAR || s.channel == CH_SEND_PEER || s.channel == CH_RECV_VAULT {
+        draw_network_view(mut c, mut s, vx, vy, vw, vh)
+    } else {
+        draw_vein_lab_view(mut c, mut s, vx, vy, vw, vh)
+    }
+}

@@ -1,0 +1,180 @@
+namespace bloodmove
+
+@repr(C)
+@derive(Copy)
+pub struct BmEvent {
+    kind: i32
+    x: i32
+    y: i32
+    a: i32
+    b: i32
+    c: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BmHwInfo {
+    drive_kind: u32
+    bus_type: u32
+    seek_penalty: u32
+    logical_sector: u32
+    physical_sector: u32
+    disk_number: u32
+    removable: u32
+    flags: u32
+    total_bytes: u64
+    free_bytes: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BmDirEntry {
+    size: u64
+    mtime_100ns: u64
+    is_dir: u32
+    attrs: u32
+}
+
+pub extern service WinPal {
+    // Timing / System
+    fn bm_now_ns() -> u64 = "bm_now_ns"
+    fn bm_sleep_ms(ms: u32) = "bm_sleep_ms"
+    fn bm_cpu_count() -> u32 = "bm_cpu_count"
+    fn bm_total_ram_bytes() -> u64 = "bm_total_ram_bytes"
+    fn bm_get_hostname(@ptr mut out: [u8], cap: u64) -> u64 = "bm_get_hostname"
+    fn bm_get_cwd(@ptr mut out: [u8], cap: u64) -> u64 = "bm_get_cwd"
+
+    // Window & Events
+    fn bm_win_open(@ptr title: [u8], title_len: u64, w: i32, h: i32) -> i32 = "bm_win_open"
+    fn bm_win_close() = "bm_win_close"
+    fn bm_win_poll(@ptr mut out: [BmEvent], max_count: i32) -> i32 = "bm_win_poll"
+    fn bm_win_present(@ptr pixels_bgra: [u32], w: i32, h: i32) = "bm_win_present"
+    fn bm_win_width() -> i32 = "bm_win_width"
+    fn bm_win_height() -> i32 = "bm_win_height"
+    fn bm_win_should_close() -> i32 = "bm_win_should_close"
+    fn bm_win_set_cursor_hand(is_hand: i32) = "bm_win_set_cursor_hand"
+    fn bm_win_flush_events() = "bm_win_flush_events"
+    fn bm_win_get_drop(index: i32, @ptr mut out: [u8], cap: u64) -> u64 = "bm_win_get_drop"
+
+    // Native Dialogs & Clipboard
+    fn bm_pick_file(@ptr mut out: [u8], cap: u64) -> u64 = "bm_pick_file"
+    fn bm_pick_folder(@ptr mut out: [u8], cap: u64) -> u64 = "bm_pick_folder"
+    fn bm_get_clipboard(@ptr mut out: [u8], cap: u64) -> u64 = "bm_get_clipboard"
+
+    // Font Atlas (Segoe UI / Consolas via GDI)
+    fn bm_build_font_atlas(
+        @ptr face: [u8],
+        face_len: u64,
+        px_size: i32,
+        bold: i32,
+        @ptr mut out_alpha: [u8],
+        atlas_w: i32,
+        atlas_h: i32,
+        @ptr mut out_metrics: [i32],
+        @ptr mut out_line_h: [i32],
+    ) -> i32 = "bm_build_font_atlas"
+
+    // Hardware Probe
+    fn bm_hw_probe(
+        @ptr path: [u8],
+        path_len: u64,
+        mut out: BmHwInfo,
+        @ptr mut out_model: [u8],
+        model_cap: u64,
+        @ptr mut out_model_len: [u64],
+    ) -> i32 = "bm_hw_probe"
+
+    // High-Speed File I/O
+    fn bm_fs_open(@ptr path: [u8], path_len: u64, flags: u32, prealloc_bytes: u64) -> u64 = "bm_fs_open"
+    fn bm_fs_open_rw_existing(@ptr path: [u8], path_len: u64) -> u64 = "bm_fs_open_rw_existing"
+    fn bm_fs_set_eof(handle: u64, size_bytes: u64) -> i32 = "bm_fs_set_eof"
+    fn bm_fs_close(handle: u64) = "bm_fs_close"
+    fn bm_fs_read_raw(handle: u64, @ptr mut buf: [u8], len: u32) -> i64 = "bm_fs_read_raw"
+    fn bm_fs_write_raw(handle: u64, @ptr buf: [u8], len: u32) -> i64 = "bm_fs_write_raw"
+    fn bm_fs_flush(handle: u64) -> i32 = "bm_fs_flush"
+    fn bm_fs_seek(handle: u64, offset: u64) -> i32 = "bm_fs_seek"
+    fn bm_fs_copy_pipeline(
+        @ptr src: [u8],
+        src_len: u64,
+        @ptr dst: [u8],
+        dst_len: u64,
+        chunk_bytes: u32,
+        sector_align: u32,
+        queue_depth: u32,
+        mode_flags: u32,
+        @ptr mut out_bytes: [u64],
+        @ptr mut out_hash: [u64],
+        @ptr mut progress_atomic: [u64],
+    ) -> i32 = "bm_fs_copy_pipeline"
+    fn bm_fs_move_fast(@ptr src: [u8], src_len: u64, @ptr dst: [u8], dst_len: u64) -> i32 = "bm_fs_move_fast"
+    fn bm_fs_delete(@ptr path: [u8], path_len: u64) -> i32 = "bm_fs_delete"
+    fn bm_fs_rmdir(@ptr path: [u8], path_len: u64) -> i32 = "bm_fs_rmdir"
+    fn bm_fs_last_error() -> u32 = "bm_fs_last_error"
+    fn bm_fs_mkdir_all(@ptr path: [u8], path_len: u64) -> i32 = "bm_fs_mkdir_all"
+    fn bm_fs_stat(@ptr path: [u8], path_len: u64, mut out: BmDirEntry) -> i32 = "bm_fs_stat"
+    fn bm_fs_get_drive_mask() -> u32 = "bm_fs_get_drive_mask"
+    fn bm_fs_find_first(
+        @ptr pat: [u8],
+        pat_len: u64,
+        @ptr mut out_name: [u8],
+        name_cap: u64,
+        @ptr mut out_name_len: [u64],
+        mut out_entry: BmDirEntry,
+    ) -> u64 = "bm_fs_find_first"
+    fn bm_fs_find_next(
+        find_h: u64,
+        @ptr mut out_name: [u8],
+        name_cap: u64,
+        @ptr mut out_name_len: [u64],
+        mut out_entry: BmDirEntry,
+    ) -> i32 = "bm_fs_find_next"
+    fn bm_fs_find_close(find_h: u64) = "bm_fs_find_close"
+
+    // Winsock2 Networking
+    fn bm_net_init() -> i32 = "bm_net_init"
+    fn bm_net_tcp_listen(port: u16, buf_bytes: i32) -> u64 = "bm_net_tcp_listen"
+    fn bm_net_tcp_accept(listen_h: u64, @ptr mut out_ip_be: [u32], buf_bytes: i32) -> u64 = "bm_net_tcp_accept"
+    fn bm_net_tcp_connect(@ptr host: [u8], host_len: u64, port: u16, buf_bytes: i32) -> u64 = "bm_net_tcp_connect"
+    fn bm_net_send_all(sock_h: u64, @ptr buf: [u8], len: u32) -> i32 = "bm_net_send_all"
+    fn bm_net_recv_all(sock_h: u64, @ptr mut buf: [u8], len: u32) -> i32 = "bm_net_recv_all"
+    fn bm_net_recv_some(sock_h: u64, @ptr mut buf: [u8], cap: u32) -> i32 = "bm_net_recv_some"
+    fn bm_net_transmit_file(sock_h: u64, file_h: u64, len_bytes: u64) -> i32 = "bm_net_transmit_file"
+    fn bm_net_close(sock_h: u64) = "bm_net_close"
+    fn bm_net_udp_open(bind_port: u16) -> u64 = "bm_net_udp_open"
+    fn bm_net_udp_bcast(udp_h: u64, port: u16, @ptr buf: [u8], len: u32) -> i32 = "bm_net_udp_bcast"
+    fn bm_net_udp_recv(udp_h: u64, @ptr mut buf: [u8], cap: u32, @ptr mut out_ip_be: [u32]) -> i32 = "bm_net_udp_recv"
+}
+
+// Preserves full UTF-8 (including Danish æ/ø/å, accented chars, spaces, emoji, CJK)!
+// Strips any trailing NUL bytes without corrupting valid multi-byte UTF-8 paths.
+pub fn bytes_to_str_lossy(buf: [u8], len: u64) -> str {
+    let n = if len > buf.len() { buf.len() } else { len }
+    let end: u64 = 0
+    while end < n {
+        if buf[end] == 0 { break }
+        end = end + 1
+    }
+    if end == 0 { return "" }
+    let b = std.bytes.Bytes.with_capacity(end)
+    b.push_bytes(buf[0..end])
+    let raw = std.bytes.Bytes.into_vec(move b)
+    try {
+        std.text.from_utf8(raw)?
+    } catch {
+        _ => {
+            // Only replace truly invalid byte sequences as a last resort
+            let fb = std.bytes.Bytes.with_capacity(end)
+            let i: u64 = 0
+            while i < end {
+                let ch = buf[i]
+                if ch >= 32 && ch < 127 { fb.push_byte(ch) } else { fb.push_byte(63) }
+                i = i + 1
+            }
+            try { fb.to_str()? } catch { _ => "" }
+        }
+    }
+}
+
+pub fn str_to_bytes_buf(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}

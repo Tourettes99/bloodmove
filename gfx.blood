@@ -1,0 +1,624 @@
+namespace bloodmove
+
+// Pack 0xAARRGGBB (Win32 little-endian BGRA top-down DIB)
+pub fn rgba(r: u32, g: u32, b: u32, a: u32) -> u32 {
+    ((a & 0xff) << 24) | ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff)
+}
+
+pub fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    0xff000000 | ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff)
+}
+
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+@inline(always)
+pub fn blend_px(dst: u32, sr: u32, sg: u32, sb: u32, sa: u32) -> u32 {
+    if sa == 0 { return dst }
+    if sa >= 255 {
+        return 0xff000000 | (sr << 16) | (sg << 8) | sb
+    }
+    let dr = (dst >> 16) & 0xff
+    let dg = (dst >> 8) & 0xff
+    let db = dst & 0xff
+    let ia = 255 - sa
+    let r = (sr * sa + dr * ia) / 255
+    let g = (sg * sa + dg * ia) / 255
+    let b = (sb * sa + db * ia) / 255
+    0xff000000 | (r << 16) | (g << 8) | b
+}
+
+@inline(always)
+pub fn blend_argb(dst: u32, src: u32) -> u32 {
+    let sa = (src >> 24) & 0xff
+    let sr = (src >> 16) & 0xff
+    let sg = (src >> 8) & 0xff
+    let sb = src & 0xff
+    blend_px(dst, sr, sg, sb, sa)
+}
+
+@inline(always)
+pub fn add_glow_px(dst: u32, sr: u32, sg: u32, sb: u32, sa: u32) -> u32 {
+    if sa == 0 { return dst }
+    let dr = (dst >> 16) & 0xff
+    let dg = (dst >> 8) & 0xff
+    let db = dst & 0xff
+    let r = dr + (sr * sa) / 255
+    let g = dg + (sg * sa) / 255
+    let b = db + (sb * sa) / 255
+    0xff000000 | ((if r > 255 { 255 } else { r }) << 16) | ((if g > 255 { 255 } else { g }) << 8) | (if b > 255 { 255 } else { b })
+}
+
+pub struct FontAtlas {
+    atlas_w: i32
+    atlas_h: i32
+    line_h: i32
+    alpha: Vec<u8>
+    metrics: Vec<i32> // 95 * 6 ints: x, y, w, h, advance, yoff
+}
+
+pub fn load_font_atlas(face: str, px_size: i32, bold: bool) -> FontAtlas needs { WinPal } {
+    let aw: i32 = 512
+    let ah: i32 = 256
+    let alpha = Vec.filled<u8>((aw * ah).to_u64(), 0u8)
+    let metrics = Vec.filled<i32>(95 * 6, 0i32)
+    let lh_arr = Vec.filled<i32>(1, px_size)
+    let fb = str_to_bytes_buf(face)
+    let bflag: i32 = if bold { 1 } else { 0 }
+    let _ok = WinPal.bm_build_font_atlas(
+        fb.view_of(), fb.len(),
+        px_size, bflag,
+        mut alpha.slice_mut(0, (aw * ah).to_u64()),
+        aw, ah,
+        mut metrics.slice_mut(0, 95 * 6),
+        mut lh_arr.slice_mut(0, 1),
+    )
+    FontAtlas {
+        atlas_w: aw,
+        atlas_h: ah,
+        line_h: lh_arr[0],
+        alpha: alpha,
+        metrics: metrics,
+    }
+}
+
+pub struct Canvas {
+    w: i32
+    h: i32
+    px: Vec<u32>
+}
+
+pub fn canvas_new(w: i32, h: i32) -> Canvas {
+    Canvas {
+        w: w,
+        h: h,
+        px: Vec.filled<u32>((w * h).to_u64(), 0xff0d0406u32),
+    }
+}
+
+pub fn canvas_fill_rect(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    if w <= 0 || h <= 0 { return }
+    let x0 = clamp_i32(x, 0, c.w)
+    let y0 = clamp_i32(y, 0, c.h)
+    let x1 = clamp_i32(x + w, 0, c.w)
+    let y1 = clamp_i32(y + h, 0, c.h)
+    let sa = (color >> 24) & 0xff
+    if sa == 0 { return }
+    let sr = (color >> 16) & 0xff
+    let sg = (color >> 8) & 0xff
+    let sb = color & 0xff
+    let cw = c.w
+    let py = y0
+    while py < y1 {
+        let row = (py * cw).to_u64()
+        let px = x0
+        if sa == 255 {
+            while px < x1 {
+                c.px[row + px.to_u64()] = color
+                px = px + 1
+            }
+        } else {
+            while px < x1 {
+                let idx = row + px.to_u64()
+                c.px[idx] = blend_px(c.px[idx], sr, sg, sb, sa)
+                px = px + 1
+            }
+        }
+        py = py + 1
+    }
+}
+
+pub fn canvas_fill_rect_grad_v(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, top_col: u32, bot_col: u32) {
+    if w <= 0 || h <= 0 { return }
+    let x0 = clamp_i32(x, 0, c.w)
+    let y0 = clamp_i32(y, 0, c.h)
+    let x1 = clamp_i32(x + w, 0, c.w)
+    let y1 = clamp_i32(y + h, 0, c.h)
+    let ta = (top_col >> 24) & 0xff
+    let tr = (top_col >> 16) & 0xff
+    let tg = (top_col >> 8) & 0xff
+    let tb = top_col & 0xff
+    let ba = (bot_col >> 24) & 0xff
+    let br = (bot_col >> 16) & 0xff
+    let bg = (bot_col >> 8) & 0xff
+    let bb = bot_col & 0xff
+    let denom = if h > 1 { (h - 1).to_f32() } else { 1.0 }
+    let py = y0
+    while py < y1 {
+        let t = clamp_f32((py - y).to_f32() / denom, 0.0, 1.0)
+        let sr = (tr.to_f32() + (br.to_f32() - tr.to_f32()) * t).to_u32()
+        let sg = (tg.to_f32() + (bg.to_f32() - tg.to_f32()) * t).to_u32()
+        let sb = (tb.to_f32() + (bb.to_f32() - tb.to_f32()) * t).to_u32()
+        let sa = (ta.to_f32() + (ba.to_f32() - ta.to_f32()) * t).to_u32()
+        let row = (py * c.w).to_u64()
+        let px = x0
+        while px < x1 {
+            let idx = row + px.to_u64()
+            c.px[idx] = blend_px(c.px[idx], sr, sg, sb, sa)
+            px = px + 1
+        }
+        py = py + 1
+    }
+}
+
+pub fn canvas_fill_rect_grad_h(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, l_col: u32, r_col: u32) {
+    if w <= 0 || h <= 0 { return }
+    let x0 = clamp_i32(x, 0, c.w)
+    let y0 = clamp_i32(y, 0, c.h)
+    let x1 = clamp_i32(x + w, 0, c.w)
+    let y1 = clamp_i32(y + h, 0, c.h)
+    let la = (l_col >> 24) & 0xff
+    let lr = (l_col >> 16) & 0xff
+    let lg = (l_col >> 8) & 0xff
+    let lb = l_col & 0xff
+    let ra = (r_col >> 24) & 0xff
+    let rr = (r_col >> 16) & 0xff
+    let rg = (r_col >> 8) & 0xff
+    let rb = r_col & 0xff
+    let denom = if w > 1 { (w - 1).to_f32() } else { 1.0 }
+    let py = y0
+    while py < y1 {
+        let row = (py * c.w).to_u64()
+        let px = x0
+        while px < x1 {
+            let t = clamp_f32((px - x).to_f32() / denom, 0.0, 1.0)
+            let sr = (lr.to_f32() + (rr.to_f32() - lr.to_f32()) * t).to_u32()
+            let sg = (lg.to_f32() + (rg.to_f32() - lg.to_f32()) * t).to_u32()
+            let sb = (lb.to_f32() + (rb.to_f32() - lb.to_f32()) * t).to_u32()
+            let sa = (la.to_f32() + (ra.to_f32() - la.to_f32()) * t).to_u32()
+            let idx = row + px.to_u64()
+            c.px[idx] = blend_px(c.px[idx], sr, sg, sb, sa)
+            px = px + 1
+        }
+        py = py + 1
+    }
+}
+
+pub fn canvas_fill_round_rect(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
+    if w <= 0 || h <= 0 { return }
+    let sa = (color >> 24) & 0xff
+    if sa == 0 { return }
+    let max_r = (if w < h { w } else { h }) / 2
+    let r = clamp_i32(radius, 0, max_r)
+    if r <= 0 {
+        canvas_fill_rect(mut c, x, y, w, h, color)
+        return
+    }
+    let sr = (color >> 16) & 0xff
+    let sg = (color >> 8) & 0xff
+    let sb = color & 0xff
+    let rf = r.to_f32()
+    let x0 = clamp_i32(x, 0, c.w)
+    let y0 = clamp_i32(y, 0, c.h)
+    let x1 = clamp_i32(x + w, 0, c.w)
+    let y1 = clamp_i32(y + h, 0, c.h)
+    let cx0 = x + r
+    let cx1 = x + w - r - 1
+    let cy0 = y + r
+    let cy1 = y + h - r - 1
+
+    let py = y0
+    while py < y1 {
+        let row = (py * c.w).to_u64()
+        let dy = if py < cy0 {
+            (cy0 - py).to_f32()
+        } else if py > cy1 {
+            (py - cy1).to_f32()
+        } else {
+            0.0
+        }
+        if dy == 0.0 {
+            let px = x0
+            while px < x1 {
+                let idx = row + px.to_u64()
+                c.px[idx] = blend_px(c.px[idx], sr, sg, sb, sa)
+                px = px + 1
+            }
+        } else {
+            let px = x0
+            while px < x1 {
+                let dx = if px < cx0 {
+                    (cx0 - px).to_f32()
+                } else if px > cx1 {
+                    (px - cx1).to_f32()
+                } else {
+                    0.0
+                }
+                if dx == 0.0 {
+                    let idx = row + px.to_u64()
+                    c.px[idx] = blend_px(c.px[idx], sr, sg, sb, sa)
+                } else {
+                    let d = (dx * dx + dy * dy).sqrt()
+                    let cov = clamp_f32(rf + 0.6 - d, 0.0, 1.0)
+                    if cov > 0.001 {
+                        let eff_a = (sa.to_f32() * cov).to_u32()
+                        let idx = row + px.to_u64()
+                        c.px[idx] = blend_px(c.px[idx], sr, sg, sb, eff_a)
+                    }
+                }
+                px = px + 1
+            }
+        }
+        py = py + 1
+    }
+}
+
+pub fn canvas_stroke_round_rect(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, radius: i32, thick: f32, color: u32) {
+    if w <= 0 || h <= 0 { return }
+    let sa = (color >> 24) & 0xff
+    if sa == 0 { return }
+    let sr = (color >> 16) & 0xff
+    let sg = (color >> 8) & 0xff
+    let sb = color & 0xff
+    let max_r = (if w < h { w } else { h }) / 2
+    let r = clamp_i32(radius, 0, max_r).to_f32()
+    let hw = w.to_f32() * 0.5
+    let hh = h.to_f32() * 0.5
+    let cx = x.to_f32() + hw
+    let cy = y.to_f32() + hh
+    let bx = hw - r - 0.5
+    let by = hh - r - 0.5
+    let pad = thick.ceil().to_i32() + 1
+    let x0 = clamp_i32(x - pad, 0, c.w)
+    let y0 = clamp_i32(y - pad, 0, c.h)
+    let x1 = clamp_i32(x + w + pad, 0, c.w)
+    let y1 = clamp_i32(y + h + pad, 0, c.h)
+    let half_t = thick * 0.5
+
+    let py = y0
+    while py < y1 {
+        let row = (py * c.w).to_u64()
+        let dy_abs = (py.to_f32() + 0.5 - cy).abs()
+        let qy = dy_abs - by
+        let qy_pos = if qy > 0.0 { qy } else { 0.0 }
+        let px = x0
+        while px < x1 {
+            let dx_abs = (px.to_f32() + 0.5 - cx).abs()
+            let qx = dx_abs - bx
+            // Skip deep interior fast!
+            if qx < (0.0 - r - half_t - 1.5) && qy < (0.0 - r - half_t - 1.5) {
+                px = px + 1
+                continue
+            }
+            let qx_pos = if qx > 0.0 { qx } else { 0.0 }
+            let outside = (qx_pos * qx_pos + qy_pos * qy_pos).sqrt()
+            let inside = if qx > qy { qx } else { qy }
+            let inside_c = if inside < 0.0 { inside } else { 0.0 }
+            let sd = outside + inside_c - r
+            let edge = sd.abs() - half_t
+            let cov = clamp_f32(0.75 - edge, 0.0, 1.0)
+            if cov > 0.01 {
+                let eff_a = (sa.to_f32() * cov).to_u32()
+                let idx = row + px.to_u64()
+                c.px[idx] = blend_px(c.px[idx], sr, sg, sb, eff_a)
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+}
+
+pub fn canvas_fill_circle(mut c: Canvas, cx: f32, cy: f32, rad: f32, color: u32) {
+    let sa = (color >> 24) & 0xff
+    if sa == 0 || rad <= 0.0 { return }
+    let sr = (color >> 16) & 0xff
+    let sg = (color >> 8) & 0xff
+    let sb = color & 0xff
+    let x0 = clamp_i32((cx - rad - 1.0).floor().to_i32(), 0, c.w)
+    let y0 = clamp_i32((cy - rad - 1.0).floor().to_i32(), 0, c.h)
+    let x1 = clamp_i32((cx + rad + 1.5).ceil().to_i32(), 0, c.w)
+    let y1 = clamp_i32((cy + rad + 1.5).ceil().to_i32(), 0, c.h)
+    let py = y0
+    while py < y1 {
+        let row = (py * c.w).to_u64()
+        let dy = py.to_f32() + 0.5 - cy
+        let px = x0
+        while px < x1 {
+            let dx = px.to_f32() + 0.5 - cx
+            let d = (dx * dx + dy * dy).sqrt()
+            let cov = clamp_f32(rad + 0.55 - d, 0.0, 1.0)
+            if cov > 0.01 {
+                let eff_a = (sa.to_f32() * cov).to_u32()
+                let idx = row + px.to_u64()
+                c.px[idx] = blend_px(c.px[idx], sr, sg, sb, eff_a)
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+}
+
+pub fn canvas_glow_circle(mut c: Canvas, cx: f32, cy: f32, rad: f32, r: u32, g: u32, b: u32, alpha: u32) {
+    if alpha == 0 || rad <= 1.0 { return }
+    let x0 = clamp_i32((cx - rad).floor().to_i32(), 0, c.w)
+    let y0 = clamp_i32((cy - rad).floor().to_i32(), 0, c.h)
+    let x1 = clamp_i32((cx + rad + 1.0).ceil().to_i32(), 0, c.w)
+    let y1 = clamp_i32((cy + rad + 1.0).ceil().to_i32(), 0, c.h)
+    let inv_r = 1.0 / rad
+    let py = y0
+    while py < y1 {
+        let row = (py * c.w).to_u64()
+        let dy = (py.to_f32() + 0.5 - cy) * inv_r
+        let px = x0
+        while px < x1 {
+            let dx = (px.to_f32() + 0.5 - cx) * inv_r
+            let d2 = dx * dx + dy * dy
+            if d2 < 1.0 {
+                let f = 1.0 - d2
+                let eff_a = (alpha.to_f32() * f * f).to_u32()
+                let idx = row + px.to_u64()
+                c.px[idx] = add_glow_px(c.px[idx], r, g, b, eff_a)
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+}
+
+pub fn canvas_draw_line(mut c: Canvas, x0f: f32, y0f: f32, x1f: f32, y1f: f32, thick: f32, color: u32) {
+    let sa = (color >> 24) & 0xff
+    if sa == 0 { return }
+    let sr = (color >> 16) & 0xff
+    let sg = (color >> 8) & 0xff
+    let sb = color & 0xff
+    let rad = thick * 0.5
+    let pad = rad + 1.5
+    let bx0 = clamp_i32((if x0f < x1f { x0f } else { x1f } - pad).floor().to_i32(), 0, c.w)
+    let by0 = clamp_i32((if y0f < y1f { y0f } else { y1f } - pad).floor().to_i32(), 0, c.h)
+    let bx1 = clamp_i32((if x0f > x1f { x0f } else { x1f } + pad).ceil().to_i32(), 0, c.w)
+    let by1 = clamp_i32((if y0f > y1f { y0f } else { y1f } + pad).ceil().to_i32(), 0, c.h)
+    let vx = x1f - x0f
+    let vy = y1f - y0f
+    let vlen2 = vx * vx + vy * vy
+    let py = by0
+    while py < by1 {
+        let row = (py * c.w).to_u64()
+        let pyf = py.to_f32() + 0.5
+        let px = bx0
+        while px < bx1 {
+            let pxf = px.to_f32() + 0.5
+            let t = if vlen2 > 0.0001 {
+                clamp_f32(((pxf - x0f) * vx + (pyf - y0f) * vy) / vlen2, 0.0, 1.0)
+            } else {
+                0.0
+            }
+            let cx = x0f + vx * t
+            let cy = y0f + vy * t
+            let d = ((pxf - cx) * (pxf - cx) + (pyf - cy) * (pyf - cy)).sqrt()
+            let cov = clamp_f32(rad + 0.6 - d, 0.0, 1.0)
+            if cov > 0.01 {
+                let eff_a = (sa.to_f32() * cov).to_u32()
+                let idx = row + px.to_u64()
+                c.px[idx] = blend_px(c.px[idx], sr, sg, sb, eff_a)
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+}
+
+pub fn measure_text(font: FontAtlas, s: str) -> i32 {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let total: i32 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = bytes[i].to_i32()
+        let idx = if ch >= 32 && ch <= 126 { (ch - 32) * 6 } else { 0 }
+        total = total + font.metrics[idx.to_u64() + 4]
+        i = i + 1
+    }
+    total
+}
+
+pub fn draw_text_clip(mut c: Canvas, font: FontAtlas, s: str, x: i32, y: i32, max_w: i32, color: u32) -> i32 {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let sa = (color >> 24) & 0xff
+    if sa == 0 { return x }
+    let sr = (color >> 16) & 0xff
+    let sg = (color >> 8) & 0xff
+    let sb = color & 0xff
+    let pen_x = x
+    let limit_x = if max_w > 0 { x + max_w } else { c.w }
+    let aw = font.atlas_w
+    let i: u64 = 0
+    while i < n {
+        let ch = bytes[i].to_i32()
+        if ch < 32 || ch > 126 {
+            i = i + 1
+            continue
+        }
+        let m_idx = ((ch - 32) * 6).to_u64()
+        let gx = font.metrics[m_idx]
+        let gy = font.metrics[m_idx + 1]
+        let gw = font.metrics[m_idx + 2]
+        let gh = font.metrics[m_idx + 3]
+        let adv = font.metrics[m_idx + 4]
+        if pen_x + adv > limit_x {
+            break
+        }
+        if ch != 32 {
+            let dy = 0
+            while dy < gh {
+                let ty = y + dy
+                if ty >= 0 && ty < c.h {
+                    let dst_row = (ty * c.w).to_u64()
+                    let src_row = ((gy + dy) * aw).to_u64()
+                    let dx = 0
+                    while dx < gw {
+                        let tx = pen_x + dx
+                        if tx >= 0 && tx < c.w {
+                            let ga = font.alpha[src_row + (gx + dx).to_u64()].to_u32()
+                            if ga > 8 {
+                                let eff = (ga * sa) / 255
+                                let idx = dst_row + tx.to_u64()
+                                c.px[idx] = blend_px(c.px[idx], sr, sg, sb, eff)
+                            }
+                        }
+                        dx = dx + 1
+                    }
+                }
+                dy = dy + 1
+            }
+        }
+        pen_x = pen_x + adv
+        i = i + 1
+    }
+    pen_x
+}
+
+pub fn draw_text(mut c: Canvas, font: FontAtlas, s: str, x: i32, y: i32, color: u32) -> i32 {
+    draw_text_clip(mut c, font, s, x, y, 0, color)
+}
+
+pub fn draw_text_center(mut c: Canvas, font: FontAtlas, s: str, cx: i32, y: i32, color: u32) {
+    let w = measure_text(font, s)
+    let _end = draw_text(mut c, font, s, cx - w / 2, y, color)
+}
+
+// ---------------------------------------------------------------------------
+// Crisp procedural vector icons (drawn in pure Blood)
+// ---------------------------------------------------------------------------
+
+pub fn draw_blood_drop_icon(mut c: Canvas, cx: f32, cy: f32, sz: f32, col: u32, glow: bool) {
+    if glow {
+        let r = (col >> 16) & 0xff
+        let g = (col >> 8) & 0xff
+        let b = col & 0xff
+        canvas_glow_circle(mut c, cx, cy + sz * 0.15, sz * 1.45, r, g, b, 90)
+    }
+    let rad = sz * 0.50
+    let by = cy + sz * 0.30
+    canvas_fill_circle(mut c, cx, by, rad, col)
+    // Sharp pointed teardrop crown
+    let steps: i32 = 14
+    let k: i32 = 0
+    while k <= steps {
+        let t = k.to_f32() / steps.to_f32()
+        let yy = lerp_f32(by, cy - sz * 0.92, t)
+        let rr = rad * (1.0 - t) * (1.0 - t * 0.25)
+        canvas_fill_circle(mut c, cx, yy, rr, col)
+        k = k + 1
+    }
+    // Crisp specular glint on left belly
+    canvas_fill_circle(mut c, cx - rad * 0.34, by - rad * 0.18, sz * 0.12, rgba(255, 225, 228, 225))
+    canvas_fill_circle(mut c, cx - rad * 0.22, by - rad * 0.42, sz * 0.06, rgba(255, 240, 244, 180))
+}
+
+pub fn draw_drive_icon(mut c: Canvas, cx: i32, cy: i32, sz: i32, col: u32, led_col: u32) {
+    let hw = sz / 2
+    let hh = (sz * 3) / 8
+    canvas_stroke_round_rect(mut c, cx - hw, cy - hh, hw * 2, hh * 2, 4, 1.8, col)
+    canvas_draw_line(mut c, (cx - hw + 3).to_f32(), (cy + 2).to_f32(), (cx + hw - 3).to_f32(), (cy + 2).to_f32(), 1.4, col)
+    canvas_fill_circle(mut c, (cx + hw - 5).to_f32(), (cy + hh - 4).to_f32(), 2.0, led_col)
+}
+
+pub fn draw_net_icon(mut c: Canvas, cx: f32, cy: f32, r: f32, col: u32) {
+    // Stylized pulsing radar globe
+    let steps: i32 = 20
+    let i: i32 = 0
+    while i < steps {
+        let a0 = (i.to_f32() / steps.to_f32()) * 6.2831853
+        let a1 = ((i + 1).to_f32() / steps.to_f32()) * 6.2831853
+        canvas_draw_line(mut c, cx + a0.cos() * r, cy + a0.sin() * r, cx + a1.cos() * r, cy + a1.sin() * r, 1.6, col)
+        canvas_draw_line(mut c, cx + a0.cos() * r * 0.45, cy + a0.sin() * r, cx + a1.cos() * r * 0.45, cy + a1.sin() * r, 1.3, col)
+        i = i + 1
+    }
+    canvas_draw_line(mut c, cx - r, cy, cx + r, cy, 1.3, col)
+    canvas_draw_line(mut c, cx - r * 0.85, cy - r * 0.45, cx + r * 0.85, cy - r * 0.45, 1.1, col)
+    canvas_draw_line(mut c, cx - r * 0.85, cy + r * 0.45, cx + r * 0.85, cy + r * 0.45, 1.1, col)
+}
+
+pub fn draw_bolt_icon(mut c: Canvas, cx: f32, cy: f32, s: f32, col: u32) {
+    canvas_draw_line(mut c, cx + s * 0.15, cy - s * 0.85, cx - s * 0.45, cy + s * 0.08, 2.4, col)
+    canvas_draw_line(mut c, cx - s * 0.45, cy + s * 0.08, cx + s * 0.12, cy + s * 0.05, 2.4, col)
+    canvas_draw_line(mut c, cx + s * 0.12, cy + s * 0.05, cx - s * 0.18, cy + s * 0.88, 2.4, col)
+}
+
+pub fn draw_check_icon(mut c: Canvas, cx: f32, cy: f32, s: f32, col: u32) {
+    canvas_draw_line(mut c, cx - s * 0.55, cy + s * 0.02, cx - s * 0.14, cy + s * 0.44, 2.2, col)
+    canvas_draw_line(mut c, cx - s * 0.14, cy + s * 0.44, cx + s * 0.58, cy - s * 0.42, 2.2, col)
+}
+
+pub fn draw_sparkline(mut c: Canvas, samples: [f32], count: u64, x: i32, y: i32, w: i32, h: i32, max_val: f32, stroke_col: u32, fill_r: u32, fill_g: u32, fill_b: u32) {
+    if count < 2 || w < 10 || h < 10 { return }
+    let mv = if max_val > 1.0 { max_val } else { 1.0 }
+    // Subtle horizontal gridlines
+    let gi: i32 = 1
+    while gi <= 3 {
+        let gy = y + (h * gi) / 4
+        canvas_fill_rect(mut c, x, gy, w, 1, rgba(160, 40, 56, 38))
+        gi = gi + 1
+    }
+    let dx = w.to_f32() / (count - 1).to_f32()
+    // Area fill columns
+    let px: i32 = 0
+    while px < w {
+        let pos = px.to_f32() / dx
+        let i0 = clamp_i32(pos.to_i32(), 0, (count - 1).to_i32()).to_u64()
+        let i1 = if i0 + 1 < count { i0 + 1 } else { i0 }
+        let frac = pos - i0.to_f32()
+        let val = lerp_f32(samples[i0], samples[i1], frac)
+        let norm = clamp_f32(val / mv, 0.0, 1.0)
+        let top_y = y + h - (norm * (h - 6).to_f32()).to_i32()
+        let col_h = y + h - top_y
+        if col_h > 0 {
+            let tx = x + px
+            let yy = top_y
+            while yy < y + h {
+                let fy = (yy - top_y).to_f32() / (if col_h > 1 { col_h.to_f32() } else { 1.0 })
+                let a = ((1.0 - fy * 0.85) * 95.0).to_u32()
+                let idx = (yy * c.w + tx).to_u64()
+                c.px[idx] = blend_px(c.px[idx], fill_r, fill_g, fill_b, a)
+                yy = yy + 1
+            }
+        }
+        px = px + 1
+    }
+    // Bright crisp glowing curve
+    let i: u64 = 0
+    while i + 1 < count {
+        let v0 = clamp_f32(samples[i] / mv, 0.0, 1.0)
+        let v1 = clamp_f32(samples[i + 1] / mv, 0.0, 1.0)
+        let x0 = x.to_f32() + i.to_f32() * dx
+        let x1 = x.to_f32() + (i + 1).to_f32() * dx
+        let y0 = (y + h).to_f32() - v0 * (h - 6).to_f32()
+        let y1 = (y + h).to_f32() - v1 * (h - 6).to_f32()
+        canvas_draw_line(mut c, x0, y0, x1, y1, 2.2, stroke_col)
+        i = i + 1
+    }
+}

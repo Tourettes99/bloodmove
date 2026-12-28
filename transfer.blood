@@ -1,0 +1,460 @@
+namespace bloodmove
+
+pub fn probe_path_hardware(path: str) -> DriveInfo needs { WinPal } {
+    let pbytes = str_to_bytes_buf(path)
+    let info = BmHwInfo {
+        drive_kind: 0,
+        bus_type: 0,
+        seek_penalty: 2,
+        logical_sector: 512,
+        physical_sector: 4096,
+        disk_number: 0xffffffff,
+        removable: 0,
+        flags: 0,
+        total_bytes: 0,
+        free_bytes: 0,
+    }
+    let model_buf = Vec.filled<u8>(256, 0u8)
+    let model_len = Vec.filled<u64>(1, 0u64)
+    let _ok = WinPal.bm_hw_probe(pbytes.view_of(), pbytes.len(), mut info, mut model_buf.slice_mut(0, 256), 256, mut model_len.slice_mut(0, 1))
+    let root = drive_root_of(path)
+    let letter = if root.len() >= 2 {
+        let b = std.bytes.Bytes.with_capacity(2)
+        b.push_byte(root.byte(0))
+        b.push_byte(58)
+        try { b.to_str()? } catch { _ => "C:" }
+    } else {
+        "C:"
+    }
+    let model = bytes_to_str_lossy(model_buf.view_of(), model_len[0])
+    DriveInfo {
+        letter: letter,
+        root: root,
+        model: if model.len() > 0 { model } else { drive_kind_name(info.drive_kind).clone() },
+        drive_kind: info.drive_kind,
+        bus_type: info.bus_type,
+        seek_penalty: info.seek_penalty,
+        logical_sector: info.logical_sector,
+        physical_sector: info.physical_sector,
+        disk_number: info.disk_number,
+        total_bytes: info.total_bytes,
+        free_bytes: info.free_bytes,
+        online: (info.flags & 1) != 0 || info.total_bytes > 0,
+    }
+}
+
+pub fn discover_local_drives(only_system_root: bool) -> Vec<DriveInfo> needs { WinPal } {
+    let out = Vec.new<DriveInfo>()
+    if only_system_root {
+        let cwd_buf = Vec.filled<u8>(512, 0u8)
+        let n = WinPal.bm_get_cwd(mut cwd_buf.slice_mut(0, 512), 512)
+        let cwd = bytes_to_str_lossy(cwd_buf.view_of(), n)
+        out.push(probe_path_hardware(cwd))
+        return out
+    }
+    let mask = WinPal.bm_fs_get_drive_mask()
+    let i: u32 = 0
+    while i < 26 {
+        if ((mask >> i) & 1) != 0 {
+            let letter_byte = (65 + i).to_u8()
+            let b = std.bytes.Bytes.with_capacity(3)
+            b.push_byte(letter_byte)
+            b.push_byte(58)
+            b.push_byte(92)
+            let root = try { b.to_str()? } catch { _ => "C:\\" }
+            let d = probe_path_hardware(root)
+            if d.online {
+                out.push(move d)
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn stat_path(path: str) -> Option<BmDirEntry> needs { WinPal } {
+    let pb = str_to_bytes_buf(path)
+    let st = BmDirEntry { size: 0, mtime_100ns: 0, is_dir: 0, attrs: 0 }
+    let ok = WinPal.bm_fs_stat(pb.view_of(), pb.len(), mut st)
+    if ok != 0 {
+        Option.Some(st)
+    } else {
+        Option.None
+    }
+}
+
+pub fn ensure_dir(dir: str) -> bool needs { WinPal } {
+    let pb = str_to_bytes_buf(dir)
+    WinPal.bm_fs_mkdir_all(pb.view_of(), pb.len()) != 0
+}
+
+pub struct FilePair {
+    src: str
+    dst: str
+    rel: str
+    size: u64
+}
+
+pub fn collect_file_pairs(src: str, dst_dir: str, rel_prefix: str, mut out: Vec<FilePair>, mut dirs_to_rm: Vec<str>) needs { WinPal } {
+    let clean_src = path_strip_trailing_sep(src.trim())
+    let clean_dst = path_strip_trailing_sep(dst_dir.trim())
+    let st_opt = stat_path(clean_src)
+    let .Some(st) = st_opt else { return }
+    if st.is_dir == 0 {
+        let base = path_basename(clean_src)
+        let rel = if rel_prefix.len() > 0 { path_join(rel_prefix, base) } else { base.clone() }
+        let dst = path_join(clean_dst, base)
+        out.push(FilePair { src: clean_src, dst: dst, rel: rel, size: st.size })
+        return
+    }
+    let pat = path_join(clean_src, "*")
+    let pat_b = str_to_bytes_buf(pat)
+    let name_buf = Vec.filled<u8>(1024, 0u8)
+    let name_len = Vec.filled<u64>(1, 0u64)
+    let entry = BmDirEntry { size: 0, mtime_100ns: 0, is_dir: 0, attrs: 0 }
+    let fh = WinPal.bm_fs_find_first(pat_b.view_of(), pat_b.len(), mut name_buf.slice_mut(0, 1024), 1024, mut name_len.slice_mut(0, 1), mut entry)
+    if fh == 0 { return }
+    defer WinPal.bm_fs_find_close(fh)
+
+    let _mk_self = ensure_dir(clean_dst)
+    dirs_to_rm.push(clean_src.clone())
+
+    while true {
+        let nm = bytes_to_str_lossy(name_buf.view_of(), name_len[0])
+        if nm != "." && nm != ".." && nm.len() > 0 {
+            let child_src = path_join(clean_src, nm)
+            if entry.is_dir != 0 {
+                // Guard against recursing into destination folder if nested inside source!
+                if !path_eq_ci(child_src, clean_dst) {
+                    let child_dst = path_join(clean_dst, nm)
+                    let next_rel = if rel_prefix.len() > 0 { path_join(rel_prefix, nm) } else { nm.clone() }
+                    collect_file_pairs(child_src, child_dst, next_rel, mut out, mut dirs_to_rm)
+                }
+            } else {
+                let child_dst = path_join(clean_dst, nm)
+                let rel = if rel_prefix.len() > 0 { path_join(rel_prefix, nm) } else { nm.clone() }
+                out.push(FilePair { src: child_src, dst: child_dst, rel: rel, size: entry.size })
+            }
+        }
+        let more = WinPal.bm_fs_find_next(fh, mut name_buf.slice_mut(0, 1024), 1024, mut name_len.slice_mut(0, 1), mut entry)
+        if more == 0 { break }
+    }
+}
+
+pub struct ExecOutcome {
+    ok: bool
+    instant_rename: bool
+    bytes: u64
+    elapsed_ms: f64
+    speed_mbs: f64
+    checksum: u64
+    note: str
+}
+
+// Same-disk HDD RAM batch copy: reads up to 64 MB sequentially into memory before
+// switching the read/write head to write sequentially to destination.
+pub fn copy_same_disk_ram_batch(src: str, dst: str, unlink_src: bool, batch_bytes: u32) -> ExecOutcome needs { WinPal } {
+    let t0 = WinPal.bm_now_ns()
+    let st_opt = stat_path(src)
+    let .Some(st) = st_opt else {
+        return ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "source missing" }
+    }
+    // Guard against copying/moving a file directly onto itself (would truncate to 0 bytes!)
+    if path_eq_ci(src, dst) {
+        return ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "Source and destination are identical" }
+    }
+
+    let sb = str_to_bytes_buf(src)
+    let db = str_to_bytes_buf(dst)
+    let hs = WinPal.bm_fs_open(sb.view_of(), sb.len(), 8, 0) // SEQUENTIAL_SCAN read
+    if hs == 0 {
+        return ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "open src failed" }
+    }
+    defer WinPal.bm_fs_close(hs)
+    let hd = WinPal.bm_fs_open(db.view_of(), db.len(), 1 | 8, st.size) // WRITE + SEQ + PREALLOC
+    if hd == 0 {
+        return ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "open dst failed" }
+    }
+    defer WinPal.bm_fs_close(hd)
+
+    let bsz = if batch_bytes >= 65536 { batch_bytes } else { 8388608 }
+    let buf = Vec.filled<u8>(bsz.to_u64(), 0u8)
+    let hash = fnv1a_init()
+    let total: u64 = 0
+    while total < st.size {
+        let got = WinPal.bm_fs_read_raw(hs, mut buf.slice_mut(0, bsz.to_u64()), bsz)
+        if got <= 0 { break }
+        let g = got.to_u64()
+        hash = fnv1a_step(hash, buf.view_of()[0..g])
+        let wrote = WinPal.bm_fs_write_raw(hd, buf.view_of(), got.to_u32())
+        if wrote != got {
+            return ExecOutcome { ok: false, instant_rename: false, bytes: total, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "write error" }
+        }
+        total = total + g
+    }
+    let _fl = WinPal.bm_fs_flush(hd)
+    let t1 = WinPal.bm_now_ns()
+    let ms = ((t1 - t0).to_f64()) / 1000000.0
+    let mbs = if ms > 0.001 { (total.to_f64() / 1048576.0) / (ms / 1000.0) } else { 9999.0 }
+    if unlink_src {
+        let _dl = WinPal.bm_fs_delete(sb.view_of(), sb.len())
+    }
+    ExecOutcome {
+        ok: true,
+        instant_rename: false,
+        bytes: total,
+        elapsed_ms: ms,
+        speed_mbs: mbs,
+        checksum: hash,
+        note: "HDD RAM-batch sequential",
+    }
+}
+
+pub fn execute_single_file(
+    src: str,
+    dst: str,
+    mode: u32,
+    profile: TuneProfile,
+    verify_hash: bool,
+) -> ExecOutcome needs { WinPal } {
+    let t0 = WinPal.bm_now_ns()
+    let st_opt = stat_path(src)
+    let .Some(st) = st_opt else {
+        return ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "Source not found" }
+    }
+
+    // Guard against copying/moving a file directly onto itself (would truncate to 0 bytes!)
+    if path_eq_ci(src, dst) {
+        return ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "Source and destination are identical" }
+    }
+
+    let sb = str_to_bytes_buf(src)
+    let db = str_to_bytes_buf(dst)
+
+    // Fastest possible physical move on same volume: O(1) NTFS metadata rename!
+    if mode == MODE_MOVE && path_same_volume(src, dst) {
+        let moved = WinPal.bm_fs_move_fast(sb.view_of(), sb.len(), db.view_of(), db.len())
+        if moved != 0 {
+            let t1 = WinPal.bm_now_ns()
+            let ms = ((t1 - t0).to_f64()) / 1000000.0
+            let eff_ms = if ms < 0.01 { 0.01 } else { ms }
+            let mbs = (st.size.to_f64() / 1048576.0) / (eff_ms / 1000.0)
+            return ExecOutcome {
+                ok: true,
+                instant_rename: true,
+                bytes: st.size,
+                elapsed_ms: ms,
+                speed_mbs: mbs,
+                checksum: 0,
+                note: "Atomic NTFS rename (O(1))",
+            }
+        }
+    }
+
+    if profile.same_disk_ram_batch {
+        return copy_same_disk_ram_batch(src, dst, mode == MODE_MOVE, profile.chunk_bytes)
+    }
+
+    let mflags: u32 = 0
+    if profile.use_no_buffering { mflags = mflags | 1 }
+    if profile.use_write_through { mflags = mflags | 2 }
+    if profile.use_sequential { mflags = mflags | 4 }
+    if mode == MODE_MOVE { mflags = mflags | 16 }
+    if verify_hash { mflags = mflags | 32 }
+
+    let out_bytes = Vec.filled<u64>(1, 0u64)
+    let out_hash = Vec.filled<u64>(1, 0u64)
+    let prog = Vec.filled<u64>(1, 0u64)
+
+    let rc = WinPal.bm_fs_copy_pipeline(
+        sb.view_of(), sb.len(),
+        db.view_of(), db.len(),
+        profile.chunk_bytes,
+        profile.sector_align,
+        profile.queue_depth,
+        mflags,
+        mut out_bytes.slice_mut(0, 1),
+        mut out_hash.slice_mut(0, 1),
+        mut prog.slice_mut(0, 1),
+    )
+
+    // Automatic buffered sequential fallback if unbuffered DMA rejected by FS/device!
+    let final_rc = rc
+    let used_nobuf = profile.use_no_buffering
+    if final_rc != 0 && used_nobuf {
+        let fb_flags = (mflags & 0xfffffffe) | 4
+        final_rc = WinPal.bm_fs_copy_pipeline(
+            sb.view_of(), sb.len(),
+            db.view_of(), db.len(),
+            1048576,
+            profile.sector_align,
+            1,
+            fb_flags,
+            mut out_bytes.slice_mut(0, 1),
+            mut out_hash.slice_mut(0, 1),
+            mut prog.slice_mut(0, 1),
+        )
+        used_nobuf = false
+    }
+
+    let t1 = WinPal.bm_now_ns()
+    let ms = ((t1 - t0).to_f64()) / 1000000.0
+    if final_rc != 0 {
+        let gle = WinPal.bm_fs_last_error()
+        return ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: ms, speed_mbs: 0.0, checksum: 0, note: "IO error ${final_rc} (win32 ${gle})" }
+    }
+    let copied = out_bytes[0]
+    let mbs = if ms > 0.001 { (copied.to_f64() / 1048576.0) / (ms / 1000.0) } else { 9999.0 }
+    let tag = if used_nobuf {
+        "${drive_kind_short(profile.kind)} direct ${profile.chunk_bytes / 1048576}MB QD${profile.queue_depth}"
+    } else {
+        "${drive_kind_short(profile.kind)} seq ${profile.chunk_bytes / 1048576}MB QD${profile.queue_depth}"
+    }
+    ExecOutcome {
+        ok: true,
+        instant_rename: false,
+        bytes: copied,
+        elapsed_ms: ms,
+        speed_mbs: mbs,
+        checksum: out_hash[0],
+        note: tag,
+    }
+}
+
+// Naive baseline 64 KB single-threaded synchronous buffered copy (what basic apps do)
+pub fn copy_naive_64k(src: str, dst: str) -> ExecOutcome needs { WinPal } {
+    let t0 = WinPal.bm_now_ns()
+    // Guard against copying/moving a file directly onto itself (would truncate to 0 bytes!)
+    if path_eq_ci(src, dst) {
+        return ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "Source and destination are identical" }
+    }
+
+    let sb = str_to_bytes_buf(src)
+    let db = str_to_bytes_buf(dst)
+    let hs = WinPal.bm_fs_open(sb.view_of(), sb.len(), 0, 0)
+    if hs == 0 {
+        return ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "open src err" }
+    }
+    defer WinPal.bm_fs_close(hs)
+    let hd = WinPal.bm_fs_open(db.view_of(), db.len(), 1, 0)
+    if hd == 0 {
+        return ExecOutcome { ok: false, instant_rename: false, bytes: 0, elapsed_ms: 0.0, speed_mbs: 0.0, checksum: 0, note: "open dst err" }
+    }
+    defer WinPal.bm_fs_close(hd)
+
+    let buf = Vec.filled<u8>(65536, 0u8)
+    let total: u64 = 0
+    while true {
+        let got = WinPal.bm_fs_read_raw(hs, mut buf.slice_mut(0, 65536), 65536)
+        if got <= 0 { break }
+        let wrote = WinPal.bm_fs_write_raw(hd, buf.view_of(), got.to_u32())
+        if wrote != got { break }
+        total = total + got.to_u64()
+    }
+    let _fl = WinPal.bm_fs_flush(hd)
+    let t1 = WinPal.bm_now_ns()
+    let ms = ((t1 - t0).to_f64()) / 1000000.0
+    let mbs = if ms > 0.001 { (total.to_f64() / 1048576.0) / (ms / 1000.0) } else { 9999.0 }
+    ExecOutcome { ok: true, instant_rename: false, bytes: total, elapsed_ms: ms, speed_mbs: mbs, checksum: 0, note: "Naive 64KB" }
+}
+
+// Generates a real test file filled with fast pseudo-random blood pattern bytes
+pub fn create_bench_file(path: str, size_bytes: u64) -> bool needs { WinPal } {
+    let pb = str_to_bytes_buf(path)
+    let hd = WinPal.bm_fs_open(pb.view_of(), pb.len(), 1 | 8, size_bytes)
+    if hd == 0 { return false }
+    defer WinPal.bm_fs_close(hd)
+
+    let chunk: u64 = 1048576
+    let buf = Vec.filled<u8>(chunk, 0u8)
+    let i: u64 = 0
+    while i < chunk {
+        buf[i] = ((i * 131 + (i >> 8) * 17) & 0xff).to_u8()
+        i = i + 1
+    }
+    let rem = size_bytes
+    while rem > 0 {
+        let w = if rem > chunk { chunk } else { rem }
+        let wrote = WinPal.bm_fs_write_raw(hd, buf.view_of(), w.to_u32())
+        if wrote <= 0 { return false }
+        rem = rem - wrote.to_u64()
+    }
+    let _fl = WinPal.bm_fs_flush(hd)
+    true
+}
+
+// Runs a real apples-to-apples benchmark strictly inside `arena_dir`!
+pub fn run_storage_benchmark(arena_dir: str, file_mb: u64, drive_kind: u32, sector: u32) -> BenchResult needs { WinPal } {
+    let _mk = ensure_dir(arena_dir)
+    let sz = file_mb * 1048576
+    let src = path_join(arena_dir, "bm_bench_src.bin")
+    let dst_naive = path_join(arena_dir, "bm_bench_naive.bin")
+    let dst_tuned = path_join(arena_dir, "bm_bench_tuned.bin")
+    let dst_direct = path_join(arena_dir, "bm_bench_direct.bin")
+    let dst_moved = path_join(arena_dir, "bm_bench_moved.bin")
+
+    if !create_bench_file(src, sz) {
+        return BenchResult {
+            has_data: false, file_mb: 0.0,
+            naive_mbs: 0.0, naive_ms: 0.0,
+            tuned_mbs: 0.0, tuned_ms: 0.0,
+            direct_mbs: 0.0, direct_ms: 0.0,
+            atomic_ms: 0.0, speedup_vs_naive: 1.0,
+            net_loopback_mbs: 0.0, net_loopback_ms: 0.0,
+        }
+    }
+
+    // 1. Naive 64 KB buffered copy
+    let r_naive = copy_naive_64k(src, dst_naive)
+
+    // 2. BloodMove HW-tuned overlapped sequential pipeline (no NO_BUFFERING for warm OS cache comparison)
+    let p_tuned = compute_tune_profile(drive_kind, drive_kind, false, sector, TUNE_AUTO)
+    let p_seq = TuneProfile {
+        use_no_buffering: false,
+        ..p_tuned
+    }
+    let r_tuned = execute_single_file(src, dst_tuned, MODE_COPY, p_seq, false)
+
+    // 3. BloodMove Direct Unbuffered DMA pipeline (FILE_FLAG_NO_BUFFERING + aligned 4MB + prealloc + overlapped)
+    let p_dir = TuneProfile {
+        chunk_bytes: 4194304,
+        queue_depth: 2,
+        use_no_buffering: true,
+        use_sequential: false,
+        ..p_tuned
+    }
+    let r_direct = execute_single_file(src, dst_direct, MODE_COPY, p_dir, false)
+
+    // 4. Same-volume instant atomic move
+    let r_move = execute_single_file(dst_direct, dst_moved, MODE_MOVE, p_tuned, false)
+
+    // Cleanup all temp files
+    let sb = str_to_bytes_buf(src)
+    let nb = str_to_bytes_buf(dst_naive)
+    let tb = str_to_bytes_buf(dst_tuned)
+    let mb = str_to_bytes_buf(dst_moved)
+    let db = str_to_bytes_buf(dst_direct)
+    let _d1 = WinPal.bm_fs_delete(sb.view_of(), sb.len())
+    let _d2 = WinPal.bm_fs_delete(nb.view_of(), nb.len())
+    let _d3 = WinPal.bm_fs_delete(tb.view_of(), tb.len())
+    let _d4 = WinPal.bm_fs_delete(mb.view_of(), mb.len())
+    let _d5 = WinPal.bm_fs_delete(db.view_of(), db.len())
+
+    let best_mbs = if r_tuned.speed_mbs > r_direct.speed_mbs { r_tuned.speed_mbs } else { r_direct.speed_mbs }
+    let speedup = if r_naive.speed_mbs > 0.1 { best_mbs / r_naive.speed_mbs } else { 1.0 }
+
+    BenchResult {
+        has_data: true,
+        file_mb: file_mb.to_f64(),
+        naive_mbs: r_naive.speed_mbs,
+        naive_ms: r_naive.elapsed_ms,
+        tuned_mbs: r_tuned.speed_mbs,
+        tuned_ms: r_tuned.elapsed_ms,
+        direct_mbs: r_direct.speed_mbs,
+        direct_ms: r_direct.elapsed_ms,
+        atomic_ms: r_move.elapsed_ms,
+        speedup_vs_naive: speedup,
+        net_loopback_mbs: 0.0,
+        net_loopback_ms: 0.0,
+    }
+}

@@ -1,0 +1,10 @@
+# Build artifacts & local scratch
+*.exe
+*.obj
+*.pdb
+*.lib
+*.exp
+*.bmp
+test_arena/
+media/gif_frames/
+.blood/
